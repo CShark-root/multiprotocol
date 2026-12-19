@@ -222,7 +222,7 @@ Docker и контейнеры Amnezia остаются на месте и ра�
 
 ## Сборка
 
-Нужны Go 1.27+ и Node.js 22+.
+Нужны Go 1.27.5+ и Node.js 22+.
 
 ```bash
 cd web && npm ci && npm run build && cd ..

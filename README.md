@@ -106,7 +106,7 @@ The main service starts the VPN cores. The `panel-net` helper handles port hoppi
 
 ## Build from source
 
-Use Go 1.27+ and Node.js 22+. Build the web app first because Go embeds its output in the binary.
+Use Go 1.27.5+ and Node.js 22+. Build the web app first because Go embeds its output in the binary.
 
 ```bash
 npm ci --prefix web
