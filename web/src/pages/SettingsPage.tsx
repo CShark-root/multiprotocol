@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Archive, Activity, Cpu, Check, Download, Globe, KeyRound, Monitor, RefreshCw, Send, ShieldCheck, ShieldOff } from 'lucide-react'
 import { ApiError, api, basePath, coreVersions, extras, type PanelSettings, type SubSettings } from '@/lib/api'
 import { Badge, Button, Card, Dialog, Field, Input, PageHeader, Select, Switch, Tabs, useSavedTab, Section } from '@/components/ui'
+import { RestoreBackup } from '@/components/RestoreBackup'
 import { CopyButton, QrImage } from '@/components/share'
 
 const tabs = ['access', 'security', 'maintenance'] as const
@@ -258,6 +259,7 @@ function TrafficHistoryCard() {
 
 function PasswordCard() {
   const { t } = useTranslation()
+  const qc = useQueryClient()
   const [current, setCurrent] = useState('')
   const [next, setNext] = useState('')
   const change = useMutation({
@@ -265,6 +267,7 @@ function PasswordCard() {
     onSuccess: () => {
       setCurrent('')
       setNext('')
+      return qc.invalidateQueries({ queryKey: ['account', 'sessions'] })
     },
   })
   return (
@@ -280,11 +283,14 @@ function PasswordCard() {
           <Field label={t('settings.currentPassword')} error={change.error instanceof ApiError && change.error.code === 'wrong_password' ? t('settings.wrongPassword') : undefined}>
             {(id) => <Input id={id} type="password" value={current} onChange={(e) => setCurrent(e.target.value)} autoComplete="current-password" required />}
           </Field>
-          <Field label={t('settings.newPassword')} hint={t('auth.passwordHint')} error={fieldError(change.error, 'password')}>
+          <Field label={t('settings.newPassword')} hint={t('auth.passwordHint')} error={change.error instanceof ApiError && change.error.code === 'validation' ? t('wizard.passwordLength') : undefined}>
             {(id) => <Input id={id} type="password" value={next} onChange={(e) => setNext(e.target.value)} autoComplete="new-password" minLength={10} required />}
           </Field>
         </div>
         {change.isSuccess && <p className="text-sm text-success">{t('settings.passwordChanged')}</p>}
+        {change.isError && !(change.error instanceof ApiError && ['validation', 'wrong_password'].includes(change.error.code)) && (
+          <p role="alert" className="text-sm text-destructive">{change.error instanceof ApiError && change.error.status === 429 ? t('auth.rateLimited') : t('common.error')}</p>
+        )}
         <Button type="submit" variant="secondary" disabled={change.isPending}>
           {t('settings.changePassword')}
         </Button>
@@ -304,11 +310,14 @@ function TotpCard() {
   const refresh = () => qc.invalidateQueries({ queryKey: ['account'] })
   const begin = useMutation({ mutationFn: api.account.totpSetup, onSuccess: (s) => setSetup(s) })
   const enable = useMutation({
-    mutationFn: () => api.account.totpEnable(setup!.secret, code),
+    mutationFn: () => api.account.totpEnable(setup!.secret, code, password),
     onSuccess: () => {
       setSetup(null)
+      begin.reset()
+      setPassword('')
       setCode('')
-      refresh()
+      qc.setQueryData(['account'], { ...account.data, totpEnabled: true })
+      return refresh()
     },
   })
   const disable = useMutation({
@@ -317,7 +326,8 @@ function TotpCard() {
       setDisabling(false)
       setPassword('')
       setCode('')
-      refresh()
+      qc.setQueryData(['account'], { ...account.data, totpEnabled: false })
+      return refresh()
     },
   })
   const on = account.data?.totpEnabled
@@ -332,8 +342,26 @@ function TotpCard() {
       required
     />
   )
-  const errText = (e: unknown) =>
-    e instanceof ApiError ? (e.code === 'invalid_totp' ? t('auth.invalidCode') : e.code === 'wrong_password' ? t('settings.wrongPassword') : e.message) : ''
+  const errText = (e: unknown) => {
+    if (e instanceof ApiError && e.code === 'invalid_totp') return t('auth.invalidCode')
+    if (e instanceof ApiError && e.code === 'wrong_password') return t('settings.wrongPassword')
+    if (e instanceof ApiError && e.status === 429) return t('auth.rateLimited')
+    return t('common.error')
+  }
+  const cancel = () => {
+    setSetup(null)
+    setDisabling(false)
+    setPassword('')
+    setCode('')
+    begin.reset()
+    enable.reset()
+    disable.reset()
+  }
+  if (account.isPending || account.isError) return (
+    <Section icon={<ShieldCheck className="size-4" />} title={t('settings.totp')}>
+      {account.isPending ? t('common.loading') : <Button variant="secondary" onClick={() => account.refetch()}>{t('common.retry')}</Button>}
+    </Section>
+  )
 
   return (
     <Section icon={on ? <ShieldCheck className="h-4 w-4" /> : <ShieldOff className="h-4 w-4" />} title={t('settings.totp')}>
@@ -342,6 +370,7 @@ function TotpCard() {
         <span className="text-muted-foreground">{on ? t('settings.totpOn') : t('settings.totpOff')}</span>
       </div>
 
+      {begin.isError && <p role="alert" className="mt-3 text-sm text-destructive">{errText(begin.error)}</p>}
       {!on && !setup && (
         <Button className="mt-4" onClick={() => begin.mutate()} disabled={begin.isPending}>
           {t('settings.totpEnable')}
@@ -366,12 +395,17 @@ function TotpCard() {
               <CopyButton text={setup.secret} />
             </div>
           </details>
-          <Field label={t('settings.code')} error={errText(enable.error) || undefined}>
+          <Field label={t('settings.currentPassword')}>
+            {(id) => <Input id={id} type="password" value={password} autoComplete="current-password" onChange={(e) => setPassword(e.target.value)} required />}
+          </Field>
+          <Field label={t('settings.code')}>
             {codeInput}
           </Field>
-          <Button type="submit" disabled={enable.isPending || code.length !== 6}>
-            {t('settings.totpConfirm')}
-          </Button>
+          {enable.isError && <p role="alert" className="text-sm text-destructive">{errText(enable.error)}</p>}
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" variant="secondary" disabled={enable.isPending} onClick={cancel}>{t('common.cancel')}</Button>
+            <Button type="submit" disabled={enable.isPending || !password || code.length !== 6}>{t('settings.totpConfirm')}</Button>
+          </div>
         </form>
       )}
       {on && (
@@ -379,7 +413,7 @@ function TotpCard() {
           {t('settings.totpDisable')}
         </Button>
       )}
-      <Dialog open={disabling} onClose={() => setDisabling(false)} title={t('settings.totpDisableTitle')} description={t('settings.totpDisableHint')}>
+      <Dialog open={disabling} busy={disable.isPending} onClose={cancel} title={t('settings.totpDisableTitle')} description={t('settings.totpDisableHint')}>
         <form
           className="space-y-4"
           onSubmit={(e: FormEvent) => {
@@ -395,7 +429,7 @@ function TotpCard() {
           </div>
           {disable.error && <p className="text-sm text-destructive">{errText(disable.error)}</p>}
           <div className="flex justify-end gap-2">
-            <Button type="button" variant="secondary" onClick={() => setDisabling(false)}>
+            <Button type="button" variant="secondary" disabled={disable.isPending} onClick={cancel}>
               {t('common.cancel')}
             </Button>
             <Button type="submit" variant="danger" disabled={disable.isPending || !password || code.length !== 6}>
@@ -410,13 +444,16 @@ function TotpCard() {
 
 function SessionsCard() {
   const { t, i18n } = useTranslation()
-  const sessions = useQuery({ queryKey: ['account', 'sessions'], queryFn: api.account.sessions })
+  const sessions = useQuery({ queryKey: ['account', 'sessions'], queryFn: api.account.sessions, refetchInterval: 30_000 })
   const revoke = useMutation({ mutationFn: api.account.revokeSession, onSuccess: () => sessions.refetch() })
   const others = useMutation({ mutationFn: api.account.revokeOthers, onSuccess: () => sessions.refetch() })
   const shortUA = (ua: string) => ua.match(/(Firefox|Edg|Chrome|Safari|Opera)\/[\d.]+/)?.[0]?.replace('Edg', 'Edge') ?? (ua.slice(0, 40) || '—')
 
   return (
     <Section icon={<Monitor className="h-4 w-4" />} title={t('settings.sessions')} hint={t('settings.sessionsHint')}>
+      {sessions.isPending && <p role="status">{t('common.loading')}</p>}
+      {sessions.isError && <Button variant="secondary" onClick={() => sessions.refetch()}>{t('common.retry')}</Button>}
+      {(revoke.isError || others.isError) && <p role="alert" className="text-sm text-destructive">{t('common.error')}</p>}
       <ul className="divide-y text-sm">
         {(sessions.data ?? []).map((s) => (
           <li key={s.id} className="flex items-center gap-3 py-2.5">
@@ -430,7 +467,7 @@ function SessionsCard() {
               </div>
             </div>
             {!s.current && (
-              <Button variant="ghost" size="sm" onClick={() => revoke.mutate(s.id)}>
+              <Button variant="ghost" size="sm" disabled={revoke.isPending || others.isPending} onClick={() => { others.reset(); revoke.mutate(s.id) }}>
                 {t('settings.revoke')}
               </Button>
             )}
@@ -438,7 +475,7 @@ function SessionsCard() {
         ))}
       </ul>
       {(sessions.data?.length ?? 0) > 1 && (
-        <Button className="mt-3" variant="secondary" size="sm" onClick={() => others.mutate()} disabled={others.isPending}>
+        <Button className="mt-3" variant="secondary" size="sm" onClick={() => { revoke.reset(); others.mutate() }} disabled={revoke.isPending || others.isPending}>
           {t('settings.revokeOthers')}
         </Button>
       )}
@@ -461,20 +498,20 @@ function DomainCard() {
   const [form, setForm] = useState<{ name: string; token: string; ipMode: 'auto' | 'custom'; ip: string; staging: boolean } | null>(null)
   const [error, setError] = useState<Record<string, string>>({})
   const [confirmDelete, setConfirmDelete] = useState(false)
-  const [startedAt, setStartedAt] = useState(0)
+  const [previousAttempt, setPreviousAttempt] = useState('')
   useEffect(() => {
     if (d && !form) setForm({ name: d.name, token: '', ipMode: d.ipMode || 'auto', ip: d.ip, staging: d.staging })
   }, [d, form])
   useEffect(() => {
     // Issuance is over once a newer attempt is recorded and no step is running.
-    if (issuing && d && !d.status.progress && new Date(d.status.lastAttempt).getTime() >= startedAt - 5000) setIssuing(false)
-  }, [d, issuing, startedAt])
+    if (issuing && d && !d.status.progress && d.status.lastAttempt !== previousAttempt) setIssuing(false)
+  }, [d, issuing, previousAttempt])
 
   const save = useMutation({
     mutationFn: () => api.domain.save(form!),
     onSuccess: (data) => {
       qc.setQueryData(['domain'], data)
-      setForm({ ...form!, token: '' })
+      setForm({ name: data.name, token: '', ipMode: data.ipMode, ip: data.ip, staging: data.staging })
       setError({})
     },
     onError: (err) => setError(err instanceof ApiError && err.field ? { [err.field]: err.message } : { form: t('common.error') }),
@@ -482,7 +519,7 @@ function DomainCard() {
   const issue = useMutation({
     mutationFn: api.domain.issue,
     onSuccess: () => {
-      setStartedAt(Date.now())
+      setPreviousAttempt(d?.status.lastAttempt ?? '')
       setIssuing(true)
     },
   })
@@ -495,6 +532,7 @@ function DomainCard() {
     },
   })
 
+  if (q.isError) return <Section icon={<Globe className="size-4" />} title={t('domain.title')}><Button variant="secondary" onClick={() => q.refetch()}>{t('common.retry')}</Button></Section>
   if (!d || !form) return null
   const saved = d.name !== '' && d.hasToken
   const dirty = form.name !== d.name || form.token !== '' || form.ipMode !== d.ipMode || form.ip !== d.ip || form.staging !== d.staging
@@ -538,7 +576,7 @@ function DomainCard() {
         {d.ipMode === 'custom' && d.ip && <p className="text-xs text-muted-foreground">{t('domain.ipCustomNote', { ip: d.ip })}</p>}
         {error.form && <p className="text-sm text-destructive">{error.form}</p>}
         {(dirty || !saved) && (
-          <Button onClick={() => save.mutate()} disabled={save.isPending || !form.name}>
+          <Button onClick={() => save.mutate()} disabled={busy || issue.isPending || remove.isPending || save.isPending || !form.name}>
             {t('common.save')}
           </Button>
         )}
@@ -558,12 +596,13 @@ function DomainCard() {
             {d.cert ? (
               <div className="rounded-xl bg-muted/60 p-3.5 text-sm">
                 <div className="flex flex-wrap items-center gap-2">
-                  <ShieldCheck className="h-4 w-4 text-success" />
+                  {d.cert.active ? <ShieldCheck className="h-4 w-4 text-success" /> : <ShieldOff className="h-4 w-4 text-destructive" />}
                   <span className="font-medium">{t('domain.certFor', { domain: d.cert.domain })}</span>
+                  {!d.cert.active && <Badge tone="danger">{t('domain.inactive')}</Badge>}
                   {d.cert.staging && <Badge tone="warning">{t('domain.stagingBadge')}</Badge>}
                 </div>
                 <div className="mt-1 text-xs text-muted-foreground">
-                  {t('domain.certUntil', { date: new Date(d.cert.notAfter).toLocaleDateString(lng, { dateStyle: 'long' }), days })} · {d.cert.issuer}
+                  {d.cert.active ? t('domain.certUntil', { date: fmt(d.cert.notAfter), days }) : fmt(d.cert.notAfter)} · {d.cert.issuer}
                 </div>
               </div>
             ) : (
@@ -577,7 +616,7 @@ function DomainCard() {
               </div>
             ) : (
               <div className="space-y-2">
-                <Button variant={d.cert ? 'secondary' : 'primary'} size="sm" disabled={issue.isPending || dirty} onClick={() => issue.mutate()}>
+                <Button variant={d.cert ? 'secondary' : 'primary'} size="sm" disabled={save.isPending || remove.isPending || issue.isPending || dirty} onClick={() => issue.mutate()}>
                   <ShieldCheck className="h-4 w-4" />
                   {d.cert ? t('domain.reissue') : t('domain.issue')}
                 </Button>
@@ -589,11 +628,12 @@ function DomainCard() {
                 </p>
               </div>
             )}
+            {(issue.isError || remove.isError) && <p role="alert" className="text-sm text-destructive">{t('common.error')}</p>}
             {!busy && d.status.lastError && (
               <p className="text-xs text-destructive">{t('domain.lastError', { error: d.status.lastError, time: fmt(d.status.lastAttempt) })}</p>
             )}
 
-            {d.cert && (
+            {d.cert?.active && !d.cert.staging && (
               <div className="space-y-1.5 rounded-xl border p-3.5 text-xs text-muted-foreground">
                 <div className="text-sm font-medium text-foreground">{t('domain.usesTitle')}</div>
                 <div>✓ {t('domain.usePanel', { domain: d.cert.domain })}</div>
@@ -609,7 +649,7 @@ function DomainCard() {
                   <Button variant="secondary" size="sm" onClick={() => setConfirmDelete(false)}>
                     {t('common.cancel')}
                   </Button>
-                  <Button variant="danger" size="sm" disabled={remove.isPending} onClick={() => remove.mutate()}>
+                  <Button variant="danger" size="sm" disabled={busy || issue.isPending || save.isPending || remove.isPending} onClick={() => remove.mutate()}>
                     {t('common.delete')}
                   </Button>
                 </div>
@@ -643,7 +683,7 @@ function BackupCard() {
         body: JSON.stringify({ password }),
       })
       if (!res.ok) {
-        setError(res.status === 403 ? t('settings.wrongPassword') : t('common.error'))
+        setError(res.status === 403 ? t('settings.wrongPassword') : res.status === 429 ? t('backup.throttled') : t('common.error'))
         return
       }
       const name = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') ?? '')?.[1] ?? 'multiprotocol-backup.tar.gz'
@@ -677,6 +717,7 @@ function BackupCard() {
           {t('backup.download')}
         </Button>
         {done && <p className="text-xs text-muted-foreground">{t('backup.done')}</p>}
+        <RestoreBackup />
         <p className="text-xs text-muted-foreground">{t('backup.restoreHint')}</p>
       </div>
       <PasswordPrompt
@@ -930,7 +971,7 @@ function TelegramCard() {
     onSuccess: (data) => {
       qc.setQueryData(['telegram'], data)
       setToken('')
-      setForm({ ...form!, backupPassword: '' })
+      setForm(null)
       setMsg({ ok: true, text: t('telegram.saved') })
     },
     onError: fail,
@@ -948,17 +989,21 @@ function TelegramCard() {
     mutationFn: api.telegram.backup,
     onSuccess: () => {
       setMsg({ ok: true, text: t('telegram.backupSent') })
-      qc.invalidateQueries({ queryKey: ['telegram'] })
     },
+    onSettled: () => qc.invalidateQueries({ queryKey: ['telegram'] }),
     onError: fail,
   })
+  if (q.isError) return <Section icon={<Send className="size-4" />} title={t('telegram.title')}><Button variant="secondary" onClick={() => q.refetch()}>{t('common.retry')}</Button></Section>
   if (!d || !form) return null
-  const ready = d.hasToken && d.chatId !== 0
+  const busy = save.isPending || find.isPending || test.isPending || backupNow.isPending
+  const dirty = !!token || !!form.backupPassword || form.chatId !== d.chatId || form.control !== d.control ||
+    form.dailyBackup !== d.dailyBackup || form.events.length !== d.events.length || form.events.some(e => !d.events.includes(e))
+  const ready = !busy && !dirty && d.hasToken && d.chatId !== 0
   const toggle = (e: string) => setForm({ ...form, events: form.events.includes(e) ? form.events.filter((x) => x !== e) : [...form.events, e] })
 
   return (
     <Section icon={<Send className="h-4 w-4" />} title={t('telegram.title')} hint={t('telegram.hint')}>
-      <div className="space-y-4">
+      <div className="space-y-4" inert={busy} onChangeCapture={() => setMsg(null)}>
         {!d.hasToken && (
           <ol className="list-decimal space-y-1 rounded-xl bg-muted/60 p-3.5 pl-8 text-sm text-muted-foreground">
             <li>{t('telegram.step1')}</li>
@@ -975,7 +1020,7 @@ function TelegramCard() {
           </Button>
         </div>
         <p className="text-sm">
-          {t('telegram.chat')}: {form.chatId ? <span className="font-medium">{form.chatName || form.chatId}</span> : <span className="text-muted-foreground">{t('telegram.noChat')}</span>}
+          {t('telegram.chat')}: {form.chatId ? <span className="font-medium">{form.chatName ? `${form.chatName} (${form.chatId})` : form.chatId}</span> : <span className="text-muted-foreground">{t('telegram.noChat')}</span>}
         </p>
 
         <div>
@@ -1006,13 +1051,11 @@ function TelegramCard() {
               <span className="block text-xs text-muted-foreground">{t('telegram.dailyBackupHint')}</span>
             </span>
           </label>
-          {form.dailyBackup && (
             <div className="mt-3">
               <Field label={t('telegram.backupPassword')} hint={d.hasBackupPassword ? t('telegram.backupPasswordSaved') : t('telegram.backupPasswordHint')}>
                 {(id) => <Input id={id} type="password" autoComplete="new-password" value={form.backupPassword} onChange={(e) => setForm({ ...form, backupPassword: e.target.value })} />}
               </Field>
             </div>
-          )}
           {d.lastBackup && !d.lastBackup.startsWith('0001') && (
             <p className="mt-2 text-xs text-muted-foreground">
               {t('telegram.lastBackup', { time: new Date(d.lastBackup).toLocaleString(i18n.language, { dateStyle: 'medium', timeStyle: 'short' }) })}
@@ -1021,15 +1064,16 @@ function TelegramCard() {
           {d.lastError && <p className="mt-1 text-xs text-destructive">{d.lastError}</p>}
         </div>
 
+        {dirty && <p className="text-sm text-muted-foreground">{t('telegram.saveFirst')}</p>}
         {msg && <p className={'text-sm ' + (msg.ok ? 'text-success' : 'text-destructive')}>{msg.text}</p>}
         <div className="flex flex-wrap gap-2">
-          <Button disabled={save.isPending} onClick={() => save.mutate()}>
+          <Button disabled={busy} onClick={() => save.mutate()}>
             {t('common.save')}
           </Button>
-          <Button variant="secondary" disabled={!ready || test.isPending} onClick={() => test.mutate()}>
+          <Button variant="secondary" disabled={!ready} onClick={() => test.mutate()}>
             {t('telegram.test')}
           </Button>
-          <Button variant="ghost" disabled={!ready || !d.hasBackupPassword || backupNow.isPending} onClick={() => backupNow.mutate()}>
+          <Button variant="ghost" disabled={!ready || !d.hasBackupPassword} onClick={() => backupNow.mutate()}>
             {t('telegram.backupNow')}
           </Button>
         </div>

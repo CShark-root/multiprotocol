@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"panel/internal/panel/auth"
+	"panel/internal/panel/backup"
 	"panel/internal/panel/service"
 	"panel/internal/panel/store"
 )
@@ -25,9 +26,10 @@ type adminDTO struct {
 }
 
 type authStateDTO struct {
-	SetupRequired bool      `json:"setupRequired"`
-	Authenticated bool      `json:"authenticated"`
-	Admin         *adminDTO `json:"admin,omitempty"`
+	MigrationAvailable bool      `json:"migrationAvailable,omitempty"`
+	SetupRequired      bool      `json:"setupRequired"`
+	Authenticated      bool      `json:"authenticated"`
+	Admin              *adminDTO `json:"admin,omitempty"`
 }
 
 func toAdminDTO(a store.Admin) *adminDTO { return &adminDTO{ID: a.ID, Username: a.Username} }
@@ -39,6 +41,7 @@ func (s *server) authState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st := authStateDTO{SetupRequired: setup}
+	st.MigrationAvailable = setup && s.canRestore() && r.TLS != nil && backup.SetupCode(s.Panel.DataDir) != ""
 	if a, ok := s.currentAdmin(r); ok {
 		st.Authenticated, st.Admin = true, toAdminDTO(a)
 	}
@@ -50,6 +53,11 @@ func (s *server) setup(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &in) {
 		return
 	}
+	if !s.restoring.CompareAndSwap(false, true) {
+		writeError(w, 409, "busy", "setup already running")
+		return
+	}
+	defer s.restoring.Store(false)
 	admin, err := s.Auth.Setup(r.Context(), in.Username, in.Password)
 	if errors.Is(err, auth.ErrAlreadySetup) {
 		writeError(w, http.StatusConflict, "already_setup", err.Error())
@@ -59,7 +67,12 @@ func (s *server) setup(w http.ResponseWriter, r *http.Request) {
 		s.handleError(w, r, err)
 		return
 	}
-	token, err := s.Auth.CreateSession(r.Context(), admin.ID, clientIP(r), r.UserAgent())
+	if s.Panel.DataDir != "" {
+		if err := backup.InitSetupCode(s.Panel.DataDir, false); err != nil {
+			s.Logger.Warn("remove setup code", "err", err)
+		}
+	}
+	token, err := s.Auth.CreateSession(r.Context(), admin, clientIP(r), r.UserAgent())
 	if err != nil {
 		s.handleError(w, r, err)
 		return
@@ -171,7 +184,12 @@ func adminFrom(ctx context.Context) store.Admin {
 
 func (s *server) limitLogin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.loginLimiter.allow(clientIP(r), time.Now()) {
+		key := clientIP(r)
+		// Authenticated confirmations must not spend the public login budget.
+		if _, ok := r.Context().Value(adminKey).(store.Admin); ok {
+			key = "admin:" + key
+		}
+		if !s.loginLimiter.allow(key, time.Now()) {
 			s.Logger.Warn("login rate limit hit", "ip", clientIP(r))
 			s.Events.Add(r.Context(), service.EventLoginThrottle, "danger", 0, "", map[string]any{"ip": clientIP(r)})
 			writeError(w, http.StatusTooManyRequests, "rate_limited", "too many attempts, try again later")

@@ -25,6 +25,11 @@ func SingBox(inbounds []store.Inbound, users []store.User, rt Routing) ([]byte, 
 	var ins []any
 	for _, ib := range inbounds {
 		if ib.Enabled && singboxProtocols[ib.Protocol] {
+			if ib.Protocol == "vless-sb" {
+				if err := validateRealitySNI(ib); err != nil {
+					return nil, err
+				}
+			}
 			ins = append(ins, singboxInbounds(ib, users)...)
 		}
 	}
@@ -96,7 +101,8 @@ func SingBox(inbounds []store.Inbound, users []store.User, rt Routing) ([]byte, 
 			}
 			return m
 		}
-		if r.Outbound == routing.Block {
+		kind := rt.bridgeTarget(r.Outbound, warp)
+		if kind == routing.Block {
 			m := base()
 			if len(r.Users) > 0 {
 				m["auth_user"] = r.Users
@@ -104,17 +110,6 @@ func SingBox(inbounds []store.Inbound, users []store.User, rt Routing) ([]byte, 
 			m["action"] = "reject"
 			rules = append(rules, m)
 			continue
-		}
-		kind := r.Outbound
-		if kind == routing.WARP && !warp {
-			kind = routing.Direct
-		}
-		if strings.HasPrefix(kind, routing.OutPrefix) {
-			if c := rt.custom(outTag(kind)); c != nil && c.Bridge.Port > 0 {
-				kind = c.Tag
-			} else {
-				kind = routing.Direct
-			}
 		}
 		for _, u := range users {
 			email := Email(u.ID)
@@ -128,14 +123,15 @@ func SingBox(inbounds []store.Inbound, users []store.User, rt Routing) ([]byte, 
 			rules = append(rules, m)
 		}
 	}
-	final := rt.Final
-	if final == routing.WARP && !warp {
-		final = routing.Direct
-	}
-	for _, u := range users {
-		rules = append(rules, map[string]any{"auth_user": []string{Email(u.ID)}, "action": "route", "outbound": singboxUserTag(final, Email(u.ID))})
-	}
+	final := rt.bridgeTarget(rt.Final, warp)
+	if final == routing.Block {
+		rules = append(rules, map[string]any{"action": "reject"})
+	} else {
+		for _, u := range users {
+			rules = append(rules, map[string]any{"auth_user": []string{Email(u.ID)}, "action": "route", "outbound": singboxUserTag(final, Email(u.ID))})
+		}
 
+	}
 	route := map[string]any{"rules": rules, "final": "direct", "default_domain_resolver": map[string]any{"server": "dns"}}
 	if strategy != "" {
 		route["default_domain_resolver"] = map[string]any{"server": "dns", "strategy": strategy}
@@ -169,14 +165,11 @@ func singboxDNS(d routing.DNSSettings) (server map[string]any, strategy string) 
 	case !ok:
 		return map[string]any{"type": "local", "tag": "dns"}, strategy
 	case srv.URL != "":
-		host, path := srv.Host, "/dns-query"
-		if _, rest, found := strings.Cut(strings.TrimPrefix(srv.URL, "https://"), "/"); found {
-			path = "/" + rest
-		}
-		m := map[string]any{"type": "https", "tag": "dns", "server": host, "path": path}
-		if h, p, err := net.SplitHostPort(host); err == nil {
-			port, _ := strconv.Atoi(p)
-			m["server"], m["server_port"] = strings.Trim(h, "[]"), port
+		_, p, _ := net.SplitHostPort(srv.Addr)
+		port, _ := strconv.Atoi(p)
+		m := map[string]any{"type": "https", "tag": "dns", "server": srv.Host, "server_port": port, "path": srv.Path}
+		if net.ParseIP(srv.Host) == nil {
+			m["domain_resolver"] = "dns-bootstrap"
 		}
 		return m, strategy
 	}
@@ -387,6 +380,12 @@ func singboxDNSConfig(rt Routing) (map[string]any, string) {
 		cond["server"] = tag
 		servers = append(servers, m)
 		rules = append(rules, cond)
+	}
+	for _, server := range servers {
+		if server.(map[string]any)["domain_resolver"] == "dns-bootstrap" {
+			servers = append(servers, map[string]any{"type": "local", "tag": "dns-bootstrap"})
+			break
+		}
 	}
 	cfg := map[string]any{"servers": servers}
 	if len(rules) > 0 {

@@ -28,7 +28,7 @@ export function MinuteTrafficChart({ data, height = 190 }: { data: MinuteTraffic
   }, [table])
   useEffect(() => setActive(null), [data, rangeMinutes])
 
-  const visible = data.slice(-rangeMinutes)
+  const visible = rangeMinutes === 1440 ? data : data.slice(-rangeMinutes)
   const totals = visible.map((p) => p.up + p.down)
   const totalUp = visible.reduce((sum, p) => sum + p.up, 0)
   const totalDown = visible.reduce((sum, p) => sum + p.down, 0)
@@ -68,7 +68,7 @@ export function MinuteTrafficChart({ data, height = 190 }: { data: MinuteTraffic
           {table ? t('chart.asChart') : t('chart.asTable')}
         </button>
       </div>
-      <div className="mb-3 flex items-center gap-1" aria-label={t('chart.zoom')}>
+      <div className="mb-3 flex flex-wrap items-center gap-1" role="group" aria-label={t('chart.zoom')}>
         <span className="mr-1 text-xs text-muted-foreground">{t('chart.zoom')}:</span>
         {([[30, 'range30'], [60, 'range60'], [360, 'range360'], [1440, 'range1440']] as const).map(([minutes, label]) => (
           <button
@@ -78,7 +78,7 @@ export function MinuteTrafficChart({ data, height = 190 }: { data: MinuteTraffic
             onClick={() => setRangeMinutes(minutes)}
             className={rangeMinutes === minutes ? 'rounded-md bg-accent px-2 py-1 text-xs font-medium text-accent-foreground' : 'rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-muted hover:text-foreground'}
           >
-            {t(`chart.${label}`)}
+            {minutes === 1440 && data.length !== 1440 ? t('chart.fullDay') : t(`chart.${label}`)}
           </button>
         ))}
       </div>

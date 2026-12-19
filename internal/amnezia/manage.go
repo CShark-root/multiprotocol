@@ -691,9 +691,6 @@ func AddClient(ctx context.Context, socket string, p AddParams) (AddedClient, er
 		"clientId": pub,
 		"userData": map[string]any{"clientName": name, "creationDate": time.Now().Format("Mon Jan 2 15:04:05 2006")},
 	})
-	if err := s.commit(ctx, confF, tableF, []byte(newConf), tableJSON(table), func(live map[string]bool) bool { return live[pub] }); err != nil {
-		return AddedClient{}, err
-	}
 
 	port, err := publicPort(ctx, s.d, s.id, conf.port)
 	if err != nil {
@@ -710,6 +707,9 @@ func AddClient(ctx context.Context, socket string, p AddParams) (AddedClient, er
 		serverPub: serverPub, psk: psk, dns: dns, port: port,
 	})
 	if err != nil {
+		return AddedClient{}, err
+	}
+	if err := s.commit(ctx, confF, tableF, []byte(newConf), tableJSON(table), func(live map[string]bool) bool { return live[pub] }); err != nil {
 		return AddedClient{}, err
 	}
 	return AddedClient{Key: pub, IP: ip.String(), Config: cfg, VPNKey: key, Version: conf.Version()}, nil

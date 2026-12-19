@@ -3,10 +3,10 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -42,10 +42,12 @@ type Syncer struct {
 	lastErr  string
 
 	rateMu        sync.RWMutex
+	ratePending   map[int64]store.TrafficAmount // owned by the collection loop
 	rates         map[int64]UserRate
 	lastSampleAt  time.Time
 	lastRateAt    time.Time
 	detailEnabled atomic.Bool
+	localTraffic  *store.LocalTraffic
 
 	// What the previous sync saw, to record transitions as events. Only the
 	// sync goroutine touches these.
@@ -63,8 +65,9 @@ type Syncer struct {
 	amneziaPaused  map[string]string    // container → signature Keys последнего удачного SetPaused
 	amneziaStarted map[string]time.Time // container → StartedAt из последнего круга
 
-	nodes    *Nodes // nil: только этот сервер
-	mainHost string // адрес главного сервера для каскадов
+	nodes     *Nodes // nil: только этот сервер
+	panelPort int
+	mainHost  string // адрес главного сервера для каскадов
 }
 
 func NewSyncer(st *store.Store, ag *agent.Agent, events *Events, xrayAPIAddr string, log *slog.Logger) *Syncer {
@@ -126,13 +129,18 @@ func (s *Syncer) Run(ctx context.Context) {
 			}
 		case <-apply.C:
 			s.sync(ctx)
+		case <-s.store.QuotaReached():
+			s.sync(ctx)
 		case <-prune.C:
 			if err := s.store.PruneTrafficMinutes(ctx, s.now().Add(-7*24*time.Hour).Unix()); err != nil {
 				s.log.Warn("prune minute traffic", "err", err)
 			}
 		case <-s.trigger:
 			// Let a burst of edits (e.g. toggling several users) land first.
-			time.Sleep(300 * time.Millisecond)
+			sleep(ctx, 300*time.Millisecond)
+			if ctx.Err() != nil {
+				return
+			}
 			s.sync(ctx)
 		}
 	}
@@ -157,7 +165,9 @@ func (s *Syncer) sync(ctx context.Context) {
 	if err != nil {
 		s.log.Error("apply config", "err", err)
 	}
-	s.watchCores(ctx)
+	if s.agent != nil {
+		s.watchCores(ctx)
+	}
 	s.mu.Lock()
 	s.lastSync = s.now()
 	s.lastErr = ""
@@ -184,7 +194,7 @@ func (s *Syncer) recordUserChanges(ctx context.Context, users []store.User, now 
 		data := map[string]any{"name": u.Name}
 		switch {
 		case cur == StatusThrottled:
-			data["speedMbps"] = u.ThrottledSpeedMbps
+			data["speedMbps"] = u.EffectiveSpeedMbps()
 			s.events.Add(ctx, EventUserThrottled, "warning", u.ID, "", data)
 		case cur == StatusLimited:
 			s.events.Add(ctx, EventUserLimited, "warning", u.ID, "", data)
@@ -214,8 +224,7 @@ func (s *Syncer) watchCores(ctx context.Context) {
 	}
 }
 
-func (s *Syncer) collect(ctx context.Context, measureRate bool) error {
-	deltas, err := s.agent.Traffic(ctx)
+func trafficAmounts(deltas []agent.TrafficDelta) map[int64]store.TrafficAmount {
 	byUser := map[int64]store.TrafficAmount{}
 	for _, d := range deltas {
 		if id, ok := compile.UserIDFromEmail(d.Email); ok {
@@ -225,30 +234,28 @@ func (s *Syncer) collect(ctx context.Context, measureRate bool) error {
 			byUser[id] = a
 		}
 	}
-	now := s.now()
-	if measureRate && err == nil {
-		s.updateRates(byUser, now)
-		if s.nodes != nil {
-			s.mergeRates(s.nodes.Rates())
-		}
+	return byUser
+}
+
+func (s *Syncer) collect(ctx context.Context, measureRate bool) error {
+	var deltas []agent.TrafficDelta
+	var err error
+	if s.agent != nil {
+		deltas, err = s.agent.Traffic(ctx)
 	}
-	if s.nodes != nil {
-		for _, d := range s.nodes.TakeTraffic() {
-			if id, ok := compile.UserIDFromEmail(d.Email); ok {
-				a := byUser[id]
-				a.Up += d.Up
-				a.Down += d.Down
-				byUser[id] = a
-			}
-		}
+	byUser := trafficAmounts(deltas)
+	now := s.now()
+	s.sampleRates(byUser, now, measureRate && err == nil)
+	if s.localTraffic != nil {
+		return errors.Join(err, s.localTraffic.Record(ctx, byUser, now, s.detailEnabled.Load()))
 	}
 	if len(byUser) > 0 {
-		if err := s.store.AddTrafficSample(ctx, byUser, now, s.detailEnabled.Load()); err != nil {
-			return err
-		}
+		return errors.Join(err, s.store.AddTrafficSample(ctx, byUser, now, s.detailEnabled.Load()))
 	}
 	return err
 }
+
+func (s *Syncer) SetLocalTraffic(l *store.LocalTraffic) { s.localTraffic = l }
 
 func (s *Syncer) apply(ctx context.Context) error {
 	inbounds, err := s.store.ListInbounds(ctx)
@@ -280,11 +287,25 @@ func (s *Syncer) apply(ctx context.Context) error {
 	}
 	all := inbounds
 	inbounds = onNode(all, 0)
-	hostOf := s.serverHosts(ctx)
-	s.applyNodes(ctx, all, active, rt, hostOf)
+	nodes, err := s.store.ListNodes(ctx)
+	if err != nil {
+		return fmt.Errorf("list nodes: %w", err)
+	}
+	hostOf := s.serverHosts(nodes)
+	nodeErr := s.applyNodes(nodes, all, active, rt, hostOf)
+	if s.agent == nil {
+		return nodeErr
+	}
 	rt = rt.ForServer(routing.MainServer, s.mainHost, hostOf)
+	return errors.Join(nodeErr, s.applyLocal(ctx, inbounds, active, rt))
+}
+
+func (s *Syncer) applyLocal(ctx context.Context, inbounds []store.Inbound, active []store.User, rt compile.Routing) error {
 	// Один 443 на Reality Xray и sing-box — через распределитель по SNI.
-	inbounds, sniCfg := compile.SharePorts(inbounds)
+	inbounds, sniCfg, err := compile.SharePorts(inbounds, rt, s.apiAddr, s.panelPort)
+	if err != nil {
+		return err
+	}
 	xrayCfg, err := compile.Xray(inbounds, active, s.apiAddr, rt)
 	if err != nil {
 		return err
@@ -319,21 +340,20 @@ func hysteriaUsers(users []store.User) []store.User {
 // applyHops sends the port hopping ranges of enabled Hysteria2 inbounds to
 // the network helper (which ignores an unchanged list).
 func (s *Syncer) applyHops(ctx context.Context, inbounds []store.Inbound) {
-	if s.hops == nil {
+	if s.hops == nil || ctx.Err() != nil {
 		return
 	}
 	hops := []nethelper.Hop{}
 	for _, ib := range inbounds {
-		h := ib.Settings.Hysteria
-		if !ib.Enabled || h == nil || h.HopPorts == "" {
-			continue
+		if h, ok := hopFor(ib.Settings.Hysteria, ib.Port); ib.Enabled && ok {
+			hops = append(hops, h)
 		}
-		lo, hi, _ := strings.Cut(h.HopPorts, "-")
-		a, _ := strconv.Atoi(lo)
-		b, _ := strconv.Atoi(hi)
-		hops = append(hops, nethelper.Hop{From: a, To: b, Target: ib.Port})
 	}
 	err := s.hops.SetHops(ctx, hops)
+	// Shutdown cancels the HTTP request even if the helper is healthy.
+	if ctx.Err() != nil {
+		return
+	}
 	if errors.Is(err, nethelper.ErrNoHelper) && len(hops) == 0 {
 		err = nil // nothing asked for; a missing helper does not matter
 	}
@@ -354,11 +374,14 @@ const EventHopFailed = "hop.failed"
 const EventSpeedFailed = "speed.failed"
 
 func (s *Syncer) applySpeeds(ctx context.Context, users []store.User) {
-	if s.speeds == nil {
+	if s.speeds == nil || ctx.Err() != nil {
 		return
 	}
 	limits := speedLimits(users)
 	err := s.speeds.SetSpeedLimits(ctx, limits)
+	if ctx.Err() != nil {
+		return
+	}
 	if errors.Is(err, nethelper.ErrNoHelper) && len(limits) == 0 {
 		err = nil
 	}
@@ -402,15 +425,11 @@ func onNode(list []store.Inbound, node int64) []store.Inbound {
 
 // applyNodes собирает конфиги для каждого узла. Узел, который ещё ни разу
 // не приходил, ждёт: без адреса его API Xray конфиг не собрать.
-func (s *Syncer) applyNodes(ctx context.Context, all []store.Inbound, active []store.User, rt compile.Routing, hostOf func(string) string) {
+func (s *Syncer) applyNodes(nodes []store.Node, all []store.Inbound, active []store.User, rt compile.Routing, hostOf func(string) string) error {
 	if s.nodes == nil {
-		return
+		return nil
 	}
-	nodes, err := s.store.ListNodes(ctx)
-	if err != nil {
-		s.log.Warn("list nodes", "err", err)
-		return
-	}
+	var failures []error
 	nrt := rt.ForNode()
 	var files []string
 	if s.routing != nil {
@@ -425,30 +444,35 @@ func (s *Syncer) applyNodes(ctx context.Context, all []store.Inbound, active []s
 		if api == "" {
 			continue
 		}
-		ibs, sniCfg := compile.SharePorts(onNode(all, node.ID))
 		srt := nrt.ForServer(strconv.FormatInt(node.ID, 10), node.Host, hostOf)
+		ibs, sniCfg, err := compile.SharePorts(onNode(all, node.ID), srt, api)
+		if err != nil {
+			failures = append(failures, fmt.Errorf("node %d (%s): allocate ports: %w", node.ID, node.Name, err))
+			continue
+		}
 		xr, err1 := compile.Xray(ibs, active, api, srt)
 		hy, err2 := compile.Hysteria(ibs, hysteriaUsers(active), srt)
 		sb, err3 := compile.SingBox(ibs, active, srt)
 		if err := errors.Join(err1, err2, err3); err != nil {
-			s.log.Warn("compile node config", "node", node.Name, "err", err)
+			failures = append(failures, fmt.Errorf("node %d (%s): compile config: %w", node.ID, node.Name, err))
 			continue
 		}
-		s.nodes.SetDesired(node.ID, map[string][]byte{"xray": xr, "hysteria": hy, "singbox": sb, "sniproxy": sniCfg}, files, speedLimits(active))
+		s.nodes.SetDesired(node.ID, api, map[string][]byte{"xray": xr, "hysteria": hy, "singbox": sb, "sniproxy": sniCfg}, files, speedLimits(active))
 	}
+	return errors.Join(failures...)
 }
+
+func (s *Syncer) SetPanelPort(port int) { s.panelPort = port }
 
 // SetMainHost — адрес этого сервера, на который другие наши серверы
 // отправляют каскадный трафик. Вызывать до Run.
 func (s *Syncer) SetMainHost(h string) { s.mainHost = h }
 
 // serverHosts — адрес сервера по его имени в выходах ("main" или id узла).
-func (s *Syncer) serverHosts(ctx context.Context) func(string) string {
+func (s *Syncer) serverHosts(nodes []store.Node) func(string) string {
 	hosts := map[string]string{routing.MainServer: s.mainHost}
-	if nodes, err := s.store.ListNodes(ctx); err == nil {
-		for _, n := range nodes {
-			hosts[strconv.FormatInt(n.ID, 10)] = n.Host
-		}
+	for _, n := range nodes {
+		hosts[strconv.FormatInt(n.ID, 10)] = n.Host
 	}
 	return func(server string) string { return hosts[server] }
 }

@@ -55,53 +55,29 @@ func (s *Syncer) collectAmnezia(ctx context.Context) error {
 				continue
 			}
 			if prev, ok := s.amneziaFree[k]; ok {
-				serverBytes += growth(prev[0], cl.RxBytes) + growth(prev[1], cl.TxBytes)
+				serverBytes += store.CounterGrowth(prev[0], cl.RxBytes) + store.CounterGrowth(prev[1], cl.TxBytes)
 			}
 			seen[k] = [2]int64{cl.RxBytes, cl.TxBytes}
 		}
 	}
-	s.amneziaFree = seen
 	if serverBytes > 0 {
 		if err := s.store.AddServerTraffic(ctx, serverBytes, s.now()); err != nil {
 			return err
 		}
 	}
-	byUser := map[int64]store.TrafficAmount{}
+	s.amneziaFree = seen
 	var changed []store.AmneziaLink
 	for _, l := range links {
 		cl, ok := clients[[2]string{l.Container, l.Key}]
 		if !ok {
 			continue // клиент выключен или удалён в приложении
 		}
-		if l.Rx >= 0 && l.Tx >= 0 {
-			a := byUser[l.UserID]
-			a.Up += growth(l.Rx, cl.RxBytes)
-			a.Down += growth(l.Tx, cl.TxBytes)
-			byUser[l.UserID] = a
-		}
 		if l.Rx != cl.RxBytes || l.Tx != cl.TxBytes {
 			l.Rx, l.Tx = cl.RxBytes, cl.TxBytes
 			changed = append(changed, l)
 		}
 	}
-	for id, a := range byUser {
-		if a.Up+a.Down == 0 {
-			delete(byUser, id)
-		}
-	}
-	if len(byUser) > 0 {
-		if err := s.store.AddTrafficSample(ctx, byUser, s.now(), s.detailEnabled.Load()); err != nil {
-			return err
-		}
-	}
-	return s.store.SetAmneziaCounters(ctx, changed)
-}
-
-func growth(prev, cur int64) int64 {
-	if cur >= prev {
-		return cur - prev
-	}
-	return cur
+	return s.store.RecordAmneziaTraffic(ctx, changed, s.now(), s.detailEnabled.Load())
 }
 
 // applyAmnezia держит выключенными клиентов тех пользователей, у кого

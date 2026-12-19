@@ -10,12 +10,14 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"sync"
 	"time"
 )
 
 type Agent struct {
-	adapters []Adapter
-	started  time.Time
+	lifecycle sync.Mutex // serialize multi-core port handoffs, restarts and shutdown
+	adapters  []Adapter
+	started   time.Time
 }
 
 func New(adapters ...Adapter) *Agent {
@@ -25,10 +27,22 @@ func New(adapters ...Adapter) *Agent {
 // Apply pushes the desired state to every core. Cores are independent: one
 // failing does not stop the others from being updated.
 func (a *Agent) Apply(ctx context.Context, st NodeState) error {
+	a.lifecycle.Lock()
+	defer a.lifecycle.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var errs []error
 	// Распределитель по SNI держит общий порт (443): выключаясь, он должен
 	// отдать порт раньше, чем Xray его займёт, а включаясь — занять после.
 	order := a.adapters
+	for _, ad := range order {
+		if release, ok := ad.(interface{ ReleaseRemoved([]byte) error }); ok {
+			if err := release.ReleaseRemoved(st.Configs[ad.Name()]); err != nil {
+				return fmt.Errorf("%s: %w", ad.Name(), err)
+			}
+		}
+	}
 	if st.Configs["sniproxy"] == nil {
 		order = make([]Adapter, 0, len(a.adapters))
 		for _, ad := range a.adapters {
@@ -53,11 +67,11 @@ func (a *Agent) Traffic(ctx context.Context) ([]TrafficDelta, error) {
 	var errs []error
 	for _, ad := range a.adapters {
 		d, err := ad.Traffic(ctx)
+		// Hysteria may have already cleared counters on healthy instances.
+		all = append(all, d...)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", ad.Name(), err))
-			continue
 		}
-		all = append(all, d...)
 	}
 	return all, errors.Join(errs...)
 }
@@ -88,6 +102,8 @@ func (a *Agent) Online(ctx context.Context) (map[string]OnlineEntry, error) {
 }
 
 func (a *Agent) Stop() {
+	a.lifecycle.Lock()
+	defer a.lifecycle.Unlock()
 	for _, ad := range a.adapters {
 		ad.Stop()
 	}
@@ -131,6 +147,8 @@ func (a *Agent) Health(ctx context.Context) NodeHealth {
 // RestartCores restarts every running core with its current config (after
 // a geo database update, or from the dashboard).
 func (a *Agent) RestartCores() error {
+	a.lifecycle.Lock()
+	defer a.lifecycle.Unlock()
 	var errs []error
 	for _, ad := range a.adapters {
 		if r, ok := ad.(interface{ Restart() error }); ok {
@@ -144,6 +162,8 @@ func (a *Agent) RestartCores() error {
 
 // RestartCore restarts one core by name (e.g. "xray").
 func (a *Agent) RestartCore(name string) error {
+	a.lifecycle.Lock()
+	defer a.lifecycle.Unlock()
 	for _, ad := range a.adapters {
 		if ad.Name() == name {
 			if r, ok := ad.(interface{ Restart() error }); ok {

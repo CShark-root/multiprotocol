@@ -35,6 +35,10 @@ export function ServersPage() {
         <Info className="mt-0.5 h-4 w-4 shrink-0" />
         <span>{t('servers.info')}</span>
       </div>
+      {nodes.isError && <div role="alert" className="mb-4 flex flex-wrap items-center gap-3 text-sm text-destructive">
+        {t('common.error')}
+        <Button size="sm" variant="secondary" disabled={nodes.isFetching} onClick={() => nodes.refetch()}>{t('common.retry')}</Button>
+      </div>}
       <div className="grid gap-4 xl:grid-cols-2">
         <ThisServer system={system.data} />
         {nodes.data?.map((n) => (
@@ -98,7 +102,7 @@ function Facts({ h }: { h: NonNullable<SystemInfo['localAgent']> }) {
         <Fact label={t('servers.uptime')} value={s.uptimeSeconds ? formatDuration(s.uptimeSeconds, lng) : '—'} />
       </div>
       <div className="mt-3 flex flex-wrap gap-1.5">
-        {h.cores
+        {(h.cores ?? [])
           .filter((c) => c.installed)
           .map((c) => (
             <Badge key={c.name} tone={c.running ? 'success' : 'muted'}>
@@ -150,6 +154,7 @@ function NodeCard({ n, panelVersion, onEdit, onRemove, onToken }: { n: ServerNod
     mutationFn: () => api.nodes.token(n.id),
     onSuccess: (d) => {
       qc.invalidateQueries({ queryKey: ['nodes'] })
+      setAskToken(false)
       onToken(d.command)
     },
   })
@@ -167,24 +172,22 @@ function NodeCard({ n, panelVersion, onEdit, onRemove, onToken }: { n: ServerNod
   return (
     <Card>
       {askToken && (
-        <Dialog open onClose={() => setAskToken(false)} title={t('servers.tokenTitle', { name: n.name })}>
+        <Dialog open busy={token.isPending} onClose={() => setAskToken(false)} title={t('servers.tokenTitle', { name: n.name })}>
           <div className="space-y-4">
             <p className="text-sm">{t('servers.tokenText')}</p>
             <div className="flex justify-end gap-2">
-              <Button variant="secondary" onClick={() => setAskToken(false)}>
+              <Button variant="secondary" disabled={token.isPending} onClick={() => setAskToken(false)}>
                 {t('common.cancel')}
               </Button>
               <Button
                 variant="danger"
                 disabled={token.isPending}
-                onClick={() => {
-                  setAskToken(false)
-                  token.mutate()
-                }}
+                onClick={() => token.mutate()}
               >
                 {t('servers.tokenConfirm')}
               </Button>
             </div>
+            {token.isError && <p role="alert" className="text-sm text-destructive">{t('common.error')}</p>}
           </div>
         </Dialog>
       )}
@@ -208,7 +211,7 @@ function NodeCard({ n, panelVersion, onEdit, onRemove, onToken }: { n: ServerNod
         </Dialog>
       )}
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
+        <div className="min-w-0 wrap-anywhere">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="font-semibold">{n.name}</h2>
             {status}
@@ -238,7 +241,7 @@ function NodeCard({ n, panelVersion, onEdit, onRemove, onToken }: { n: ServerNod
           <Button size="icon" variant="ghost" aria-label={t('servers.restart')} title={t('servers.restart')} disabled={!n.online || restart.isPending} onClick={() => restart.mutate()}>
             <RefreshCw className="h-4 w-4" />
           </Button>
-          <Button size="icon" variant="ghost" aria-label={t('servers.newCommand')} title={t('servers.newCommand')} disabled={token.isPending} onClick={() => setAskToken(true)}>
+          <Button size="icon" variant="ghost" aria-label={t('servers.newCommand')} title={t('servers.newCommand')} disabled={token.isPending} onClick={() => { token.reset(); setAskToken(true) }}>
             <KeyRound className="h-4 w-4" />
           </Button>
           <Button size="icon" variant="ghost" aria-label={t('servers.edit')} title={t('servers.edit')} onClick={onEdit}>
@@ -250,8 +253,10 @@ function NodeCard({ n, panelVersion, onEdit, onRemove, onToken }: { n: ServerNod
         </div>
       </div>
       {update.isSuccess && <p className="mt-3 text-xs text-muted-foreground">{t('servers.updateSent')}</p>}
+      {restart.isSuccess && <p role="status" className="mt-3 text-xs text-muted-foreground">{t('servers.restartQueued')}</p>}
+      {restart.isError && <p role="alert" className="mt-3 text-xs text-destructive">{t('common.error')}</p>}
       {update.isError && <p className="mt-3 text-xs text-destructive">{t('common.error')}</p>}
-      {n.applyError && <p className="mt-3 rounded-xl bg-destructive-soft px-3 py-2 text-xs text-destructive">{n.applyError}</p>}
+      {n.applyError && <p role="alert" className="mt-3 rounded-xl bg-destructive-soft px-3 py-2 text-xs text-destructive wrap-anywhere">{n.applyError}</p>}
       {n.health && n.online ? (
         <Facts h={n.health} />
       ) : (
@@ -292,8 +297,9 @@ function NodeDialog({ node, onClose, onCreated }: { node?: ServerNode; onClose: 
   })
   const err = m.error instanceof ApiError ? (m.error.field ? `${m.error.field}: ${m.error.message}` : m.error.message) : m.error ? t('common.error') : ''
   return (
-    <Dialog open onClose={onClose} title={node ? t('servers.edit') : t('servers.addTitle')}>
+    <Dialog open busy={m.isPending} onClose={onClose} title={node ? t('servers.edit') : t('servers.addTitle')}>
       <form
+        inert={m.isPending}
         className="space-y-4"
         onSubmit={(e) => {
           e.preventDefault()
@@ -332,7 +338,7 @@ function CommandDialog({ name, command, onClose }: { name: string; command: stri
         </div>
         <p className="rounded-xl bg-warning-soft px-3.5 py-2.5 text-xs text-warning">{t('servers.commandSecret')}</p>
         <div className="flex justify-end">
-          <Button onClick={onClose}>OK</Button>
+          <Button onClick={onClose}>{t('common.close')}</Button>
         </div>
       </div>
     </Dialog>
@@ -351,11 +357,14 @@ function RemoveDialog({ n, onClose }: { n: ServerNode; onClose: () => void }) {
     },
   })
   return (
-    <Dialog open onClose={onClose} title={t('servers.removeTitle', { name: n.name })}>
+    <Dialog open busy={m.isPending} onClose={onClose} title={t('servers.removeTitle', { name: n.name })}>
       <div className="space-y-4">
         <p className="text-sm">{t('servers.removeText')}</p>
+        {m.isError && <p role="alert" className="text-sm text-destructive">
+          {m.error instanceof ApiError && m.error.code === 'node_in_use' ? t('servers.inUse') : t('common.error')}
+        </p>}
         <div className="flex justify-end gap-2">
-          <Button variant="secondary" onClick={onClose}>
+          <Button variant="secondary" disabled={m.isPending} onClick={onClose}>
             {t('common.cancel')}
           </Button>
           <Button variant="danger" disabled={m.isPending} onClick={() => m.mutate()}>

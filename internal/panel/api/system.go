@@ -1,7 +1,10 @@
 package api
 
 import (
+	"io"
 	"net/http"
+	"os"
+	"strconv"
 	"time"
 
 	"panel/internal/agent"
@@ -100,10 +103,31 @@ func (s *server) downloadBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.Store.AddAudit(r.Context(), store.AuditEntry{AdminID: admin.ID, Action: "backup.download", TargetType: "system"}, time.Now())
+	f, err := os.CreateTemp(s.Panel.DataDir, ".download-*")
+	if err != nil {
+		s.handleError(w, r, err)
+		return
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if err := backup.Write(r.Context(), s.Store, s.Panel.DataDir, f); err != nil {
+		s.handleError(w, r, err)
+		return
+	}
+	size, err := f.Seek(0, io.SeekCurrent)
+	if err != nil {
+		s.handleError(w, r, err)
+		return
+	}
+	if _, err = f.Seek(0, io.SeekStart); err != nil {
+		s.handleError(w, r, err)
+		return
+	}
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	w.Header().Set("Content-Type", "application/gzip")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+backup.Name(time.Now())+`"`)
 	w.Header().Set("Cache-Control", "no-store")
-	if err := backup.Write(r.Context(), s.Store, s.Panel.DataDir, w); err != nil {
+	if _, err := io.Copy(w, f); err != nil {
 		s.Logger.Error("backup", "err", err)
 	}
 }

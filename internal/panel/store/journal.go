@@ -217,6 +217,22 @@ func (s *Store) ListAudit(ctx context.Context, beforeID int64, limit int) ([]Aud
 			return nil, err
 		}
 		r.TS, r.Diff = fromUnix(ts), json.RawMessage(diff)
+		// Older user audit entries included the full Amnezia configuration.
+		if r.TargetType == "user" && (r.Action == "user.create" || r.Action == "user.update") {
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(r.Diff, &fields); err != nil {
+				return nil, err
+			}
+			for key := range fields {
+				if strings.EqualFold(key, "amneziaKey") {
+					delete(fields, key)
+				}
+			}
+			r.Diff, err = json.Marshal(fields)
+			if err != nil {
+				return nil, err
+			}
+		}
 		out = append(out, r)
 	}
 	return out, rows.Err()

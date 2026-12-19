@@ -36,7 +36,7 @@ var privateCIDRs = []string{
 }
 
 // xrayProtocols are the inbound protocols served by Xray.
-var xrayProtocols = map[string]bool{"vless": true, "trojan": true, "vmess": true, "shadowsocks": true}
+var xrayProtocols = map[string]bool{"wireguard": true, "vless": true, "trojan": true, "vmess": true, "shadowsocks": true, "masque": true, "masque-h2": true}
 
 // Xray builds the Xray config for the enabled inbounds and active users.
 // It returns nil when there is nothing to serve, meaning "stop the core".
@@ -46,6 +46,25 @@ func Xray(inbounds []store.Inbound, users []store.User, apiAddr string, rt Routi
 	var ins []any
 	for _, ib := range inbounds {
 		if ib.Enabled && xrayProtocols[ib.Protocol] {
+			if ib.Protocol == "wireguard" {
+				if len(users) == 0 {
+					continue
+				}
+				in, err := wireGuardInbound(ib, users)
+				if err != nil {
+					return nil, err
+				}
+				ins = append(ins, in)
+				continue
+			}
+			if IsMasque(ib.Protocol) {
+				if err := validateMasque(ib); err != nil {
+					return nil, err
+				}
+				if len(users) == 0 {
+					continue
+				}
+			}
 			ins = append(ins, xrayInbound(ib, users))
 		}
 	}
@@ -88,6 +107,24 @@ func Xray(inbounds []store.Inbound, users []store.User, apiAddr string, rt Routi
 	}
 	limited := limitedUsers(users)
 	needIP := false
+	// Received cascades terminate here. Apply global blocks before allowing egress.
+	if len(rt.Cascades) > 0 {
+		var tags []string
+		for _, e := range rt.Cascades {
+			tags = append(tags, "cascade_"+e.ID)
+		}
+		for _, r := range rt.Rules {
+			if r.Outbound != routing.Block || len(r.Users) > 0 {
+				continue
+			}
+			xr, _ := xrayRules(r)
+			for _, v := range xr {
+				v.(map[string]any)["inboundTag"] = tags
+				rules = append(rules, v)
+			}
+		}
+		rules = append(rules, map[string]any{"inboundTag": tags, "outboundTag": routing.Direct})
+	}
 	for _, r := range rt.Rules {
 		if r.Outbound != routing.Block {
 			for _, u := range limited {
@@ -108,6 +145,9 @@ func Xray(inbounds []store.Inbound, users []store.User, apiAddr string, rt Routi
 		needIP = needIP || usesIP
 	}
 	for _, u := range limited {
+		if rt.Final == routing.Block {
+			break
+		}
 		rules = append(rules, map[string]any{
 			"user": []string{Email(u.ID)}, "outboundTag": speedTag(outTag(rt.Final), u.ID),
 		})
@@ -116,6 +156,10 @@ func Xray(inbounds []store.Inbound, users []store.User, apiAddr string, rt Routi
 	if needIP {
 		// Let geoip and CIDR rules see the address of a domain request.
 		domainStrategy = "IPIfNonMatch"
+		// Per-user and cascade catch-alls preclude a second lookup pass.
+		if len(limited) > 0 || len(rt.Cascades) > 0 {
+			domainStrategy = "IPOnDemand"
+		}
 	}
 	cfg := map[string]any{
 		"log": map[string]any{"loglevel": "warning", "access": "none"},
@@ -159,27 +203,31 @@ func xrayOutbounds(rt Routing, users []store.User) []any {
 				addrs = append(addrs, a)
 			}
 		}
-		strategy := "ForceIPv4v6"
-		if rt.DNS.Strategy == routing.OnlyIPv4 {
-			strategy = "ForceIPv4"
+		if w.Masque != "" {
+			outs = append(outs, masqueWARP(w, addrs))
+		} else {
+			strategy := "ForceIPv4v6"
+			if rt.DNS.Strategy == routing.OnlyIPv4 {
+				strategy = "ForceIPv4"
+			}
+			outs = append(outs, map[string]any{
+				"tag": routing.WARP, "protocol": "wireguard",
+				"settings": map[string]any{
+					"secretKey": w.PrivateKey,
+					"address":   addrs,
+					"peers": []any{map[string]any{
+						"publicKey": w.PeerPublicKey, "endpoint": warpEndpoint(w.Endpoint),
+						// Keeps the session with Cloudflare alive between bursts of traffic.
+						"keepAlive":  25,
+						"allowedIPs": []string{"0.0.0.0/0", "::/0"},
+					}},
+					"reserved":       w.Reserved,
+					"mtu":            warpMTU,
+					"noKernelTun":    true,
+					"domainStrategy": strategy,
+				},
+			})
 		}
-		outs = append(outs, map[string]any{
-			"tag": routing.WARP, "protocol": "wireguard",
-			"settings": map[string]any{
-				"secretKey": w.PrivateKey,
-				"address":   addrs,
-				"peers": []any{map[string]any{
-					"publicKey": w.PeerPublicKey, "endpoint": warpEndpoint(w.Endpoint),
-					// Keeps the session with Cloudflare alive between bursts of traffic.
-					"keepAlive":  25,
-					"allowedIPs": []string{"0.0.0.0/0", "::/0"},
-				}},
-				"reserved":       w.Reserved,
-				"mtu":            warpMTU,
-				"noKernelTun":    true,
-				"domainStrategy": strategy,
-			},
-		})
 	}
 	for _, c := range rt.Custom {
 		o := map[string]any{"tag": c.Tag, "protocol": c.Out.Protocol, "settings": c.Out.Settings}
@@ -212,7 +260,7 @@ func xrayOutbounds(rt Routing, users []store.User) []any {
 		}
 	}
 	for i, o := range outs {
-		if o.(map[string]any)["tag"] == rt.Final {
+		if o.(map[string]any)["tag"] == outTag(rt.Final) {
 			outs[0], outs[i] = outs[i], outs[0]
 			break
 		}
@@ -356,6 +404,14 @@ func xrayInbound(ib store.Inbound, users []store.User) map[string]any {
 	}()
 	clients := []any{}
 	switch ib.Protocol {
+	case "masque", "masque-h2":
+		for _, u := range users {
+			clients = append(clients, map[string]any{"email": Email(u.ID), "pass": MasquePassword(ib, u)})
+		}
+		t := ib.Settings.TLS
+		in["protocol"] = "masque"
+		in["settings"] = map[string]any{"users": clients, "address": []string{"10.233.0.1/16", "fd42:6d61:7371::1/64"}, "mtu": 1280}
+		in["streamSettings"] = masqueStream(MasqueALPN(ib.Protocol), map[string]any{"certificates": []any{map[string]any{"certificate": pemLines(t.CertPEM), "key": pemLines(t.KeyPEM)}}}, map[string]any{})
 	case "vless":
 		for _, u := range users {
 			c := map[string]any{"id": u.UUID, "email": Email(u.ID)}

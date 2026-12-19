@@ -7,10 +7,11 @@ import (
 )
 
 type Admin struct {
+	AuthVersion  int64 `json:"-"`
 	ID           int64
 	Username     string
-	PasswordHash string
-	TOTPSecret   string // "" = two-factor authentication off
+	PasswordHash string `json:"-"`
+	TOTPSecret   string `json:"-"` // "" = two-factor authentication off
 	CreatedAt    time.Time
 }
 
@@ -44,7 +45,7 @@ func (s *Store) CreateFirstAdmin(ctx context.Context, username, passwordHash str
 	return Admin{ID: id, Username: username, PasswordHash: passwordHash, CreatedAt: fromUnix(now.Unix())}, nil
 }
 
-const adminColumns = `id, username, password_hash, COALESCE(totp_secret, ''), created_at`
+const adminColumns = `id, username, password_hash, COALESCE(totp_secret, ''), created_at, auth_version`
 
 func (s *Store) AdminByUsername(ctx context.Context, username string) (Admin, error) {
 	return scanAdmin(s, s.db.QueryRowContext(ctx, `SELECT `+adminColumns+` FROM admins WHERE username = ?`, username))
@@ -54,26 +55,72 @@ func (s *Store) AdminByID(ctx context.Context, id int64) (Admin, error) {
 	return scanAdmin(s, s.db.QueryRowContext(ctx, `SELECT `+adminColumns+` FROM admins WHERE id = ?`, id))
 }
 
-func (s *Store) SetAdminPassword(ctx context.Context, id int64, passwordHash string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE admins SET password_hash = ? WHERE id = ?`, passwordHash, id)
-	return err
+// AdminBySession reads the session and credentials from one database snapshot.
+func (s *Store) AdminBySession(ctx context.Context, tokenHash string, now time.Time) (Admin, error) {
+	return scanAdmin(s, s.db.QueryRowContext(ctx, `SELECT `+adminColumns+` FROM admins
+		WHERE id = (SELECT admin_id FROM sessions WHERE token_hash=? AND expires_at>?)`, tokenHash, now.Unix()))
 }
 
-// SetAdminTOTP stores the secret; "" turns two-factor authentication off.
-func (s *Store) SetAdminTOTP(ctx context.Context, id int64, secret string) error {
+// Credential changes invalidate concurrent logins and revoke old sessions in
+// the same transaction. An empty keepHash signs out every session.
+func (s *Store) changeCredentials(ctx context.Context, admin Admin, keepHash, query string, args ...any) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	args = append(args, admin.ID, admin.AuthVersion)
+	query += " WHERE id=? AND auth_version=?"
+	if keepHash != "" {
+		query += " AND EXISTS (SELECT 1 FROM sessions WHERE admin_id=admins.id AND token_hash=?)"
+		args = append(args, keepHash)
+	}
+	res, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrConflict
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM sessions WHERE admin_id=? AND token_hash<>?`, admin.ID, keepHash); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ChangeAdminPassword(ctx context.Context, admin Admin, hash, keepHash string, disableTOTP bool) error {
+	query := `UPDATE admins SET password_hash=?, auth_version=auth_version+1`
+	if disableTOTP {
+		query += ", totp_secret=NULL, totp_step=-1"
+	}
+	return s.changeCredentials(ctx, admin, keepHash, query, hash)
+}
+
+func (s *Store) SetAdminTOTP(ctx context.Context, admin Admin, secret string, step int64, keepHash string) error {
 	encrypted, err := s.cipher.encrypt("admin TOTP secret", secret)
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE admins SET totp_secret = ? WHERE id = ?`,
-		sql.NullString{String: encrypted, Valid: encrypted != ""}, id)
-	return err
+	return s.changeCredentials(ctx, admin, keepHash, `UPDATE admins SET totp_secret=?, totp_step=?, auth_version=auth_version+1`, sql.NullString{String: encrypted, Valid: encrypted != ""}, step)
+}
+
+func (s *Store) ConsumeTOTP(ctx context.Context, admin Admin, step int64) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE admins SET totp_step=? WHERE id=? AND auth_version=? AND totp_step<?`, step, admin.ID, admin.AuthVersion, step)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
 }
 
 func scanAdmin(s *Store, row *sql.Row) (Admin, error) {
 	var a Admin
 	var created int64
-	if err := row.Scan(&a.ID, &a.Username, &a.PasswordHash, &a.TOTPSecret, &created); err != nil {
+	if err := row.Scan(&a.ID, &a.Username, &a.PasswordHash, &a.TOTPSecret, &created, &a.AuthVersion); err != nil {
 		return Admin{}, notFound(err)
 	}
 	var err error

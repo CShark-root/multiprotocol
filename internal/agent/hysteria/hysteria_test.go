@@ -6,12 +6,16 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 )
 
 func TestAuthEndpointAndUserRemoval(t *testing.T) {
 	a := New(filepath.Join(t.TempDir(), "missing-hysteria"), t.TempDir(), slog.Default())
+	defer a.Stop()
 	state, _ := json.Marshal(State{Users: map[string]string{"pw-1": "u1", "pw-2": "u2"}})
 	if err := a.Apply(context.Background(), state); err != nil {
 		t.Fatal(err)
@@ -52,6 +56,35 @@ func TestAuthEndpointAndUserRemoval(t *testing.T) {
 		if resp.StatusCode == http.StatusOK {
 			t.Fatal("auth answered on a wrong path")
 		}
+	}
+}
+
+func TestRotationAndRetry(t *testing.T) {
+	a := New("", t.TempDir(), slog.Default())
+	a.setUsers(map[string]string{"old": "u1"})
+	removed := a.setUsers(map[string]string{"new": "u1"})
+	if len(removed) != 1 || removed[0] != "u1" {
+		t.Fatal(removed)
+	}
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var emails []string
+		if err := json.NewDecoder(r.Body).Decode(&emails); err != nil || len(emails) != 1 || emails[0] != "u1" {
+			t.Error("wrong sessions", emails)
+		}
+		if calls.Add(1) == 1 {
+			w.WriteHeader(503)
+			return
+		}
+		w.WriteHeader(204)
+	}))
+	defer srv.Close()
+	in := instance{statsAddr: strings.TrimPrefix(srv.URL, "http://")}
+	if err := in.revoke(t.Context(), removed); err == nil {
+		t.Fatal("failure ignored")
+	}
+	if err := in.revoke(t.Context(), nil); err != nil || in.pendingKick != nil || calls.Load() != 2 {
+		t.Fatal(err)
 	}
 }
 

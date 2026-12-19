@@ -17,6 +17,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,9 +31,10 @@ const api = "https://api.cloudflareclient.com/v0a2158"
 var client = &http.Client{Timeout: 20 * time.Second}
 
 type regResponse struct {
-	ID      string `json:"id"`
-	Token   string `json:"token"`
-	Account struct {
+	WarpEnabled *bool  `json:"warp_enabled,omitempty"`
+	ID          string `json:"id"`
+	Token       string `json:"token"`
+	Account     struct {
 		License     string `json:"license"`
 		AccountType string `json:"account_type"`
 		WarpPlus    bool   `json:"warp_plus"`
@@ -56,18 +58,27 @@ type regResponse struct {
 }
 
 func call(ctx context.Context, method, path, token string, body any, out any) error {
+	return deviceCall(ctx, false, method, path, token, body, out)
+}
+
+func deviceCall(ctx context.Context, masque bool, method, path, token string, body any, out any) error {
 	var rd io.Reader
 	if body != nil {
 		b, _ := json.Marshal(body)
 		rd = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, api+path, rd)
+	base, version := api, "a-6.11-2223"
+	if masque {
+		base = "https://api.cloudflareclient.com/v0a4471"
+		version = "a-6.35-4471"
+	}
+	req, err := http.NewRequestWithContext(ctx, method, base+path, rd)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "okhttp/3.12.1")
-	req.Header.Set("CF-Client-Version", "a-6.11-2223")
+	req.Header.Set("CF-Client-Version", version)
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -78,6 +89,9 @@ func call(ctx context.Context, method, path, token string, body any, out any) er
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode/100 != 2 {
+		if masque {
+			return fmt.Errorf("Cloudflare MASQUE: HTTP %d", resp.StatusCode)
+		}
 		msg := strings.TrimSpace(string(data))
 		if len(msg) > 200 {
 			msg = msg[:200]
@@ -109,8 +123,14 @@ func Register(ctx context.Context) (*routing.WarpAccount, error) {
 	if err := call(ctx, http.MethodPost, "/reg", "", body, &r); err != nil {
 		return nil, err
 	}
-	if len(r.Config.Peers) == 0 || r.Config.Interface.Addresses.V4 == "" {
+	v4, _ := netip.ParseAddr(r.Config.Interface.Addresses.V4)
+	v6, _ := netip.ParseAddr(r.Config.Interface.Addresses.V6)
+	if r.ID == "" || r.Token == "" || len(r.Config.Peers) == 0 || !v4.Is4() || r.Config.Interface.Addresses.V6 != "" && (!v6.Is6() || v6.Zone() != "") {
 		return nil, errors.New("cloudflare: unexpected registration response")
+	}
+	peer, err := base64.StdEncoding.DecodeString(r.Config.Peers[0].PublicKey)
+	if err != nil || len(peer) != 32 {
+		return nil, errors.New("cloudflare: invalid peer public key")
 	}
 	acc := &routing.WarpAccount{
 		ID: r.ID, Token: r.Token, License: r.Account.License, WarpPlus: isPlus(r),
@@ -128,7 +148,7 @@ func Register(ctx context.Context) (*routing.WarpAccount, error) {
 	if id, err := base64.StdEncoding.DecodeString(r.Config.ClientID); err == nil && len(id) == 3 {
 		acc.Reserved = []int{int(id[0]), int(id[1]), int(id[2])}
 	} else {
-		acc.Reserved = []int{0, 0, 0}
+		return nil, errors.New("cloudflare: invalid client_id")
 	}
 	return acc, nil
 }
@@ -168,7 +188,7 @@ func SetLicense(ctx context.Context, acc *routing.WarpAccount, license string) (
 
 // Delete removes the device from Cloudflare (best effort).
 func Delete(ctx context.Context, acc *routing.WarpAccount) error {
-	return call(ctx, http.MethodDelete, "/reg/"+acc.ID, acc.Token, nil, nil)
+	return deviceCall(ctx, acc.Masque != "", http.MethodDelete, "/reg/"+acc.ID, acc.Token, nil, nil)
 }
 
 // Trace is what https://www.cloudflare.com/cdn-cgi/trace reports.
@@ -189,7 +209,7 @@ func Check(ctx context.Context, bridge *routing.Bridge) (Trace, error) {
 			return dialSOCKS(ctx, "127.0.0.1:"+strconv.Itoa(b.Port), b.User, b.Password, addr)
 		}
 	}
-	c := &http.Client{Transport: tr, Timeout: 15 * time.Second}
+	c := &http.Client{Transport: tr, Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.cloudflare.com/cdn-cgi/trace", nil)
 	start := time.Now()
 	resp, err := c.Do(req)
@@ -197,10 +217,19 @@ func Check(ctx context.Context, bridge *routing.Bridge) (Trace, error) {
 		return Trace{}, err
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+	if resp.StatusCode != http.StatusOK {
+		return Trace{}, fmt.Errorf("trace: HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 8193))
+	if err != nil {
+		return Trace{}, err
+	}
+	if len(data) > 8192 {
+		return Trace{}, errors.New("trace too large")
+	}
 	t := Trace{LatencyMs: time.Since(start).Milliseconds()}
 	for _, line := range strings.Split(string(data), "\n") {
-		k, v, _ := strings.Cut(line, "=")
+		k, v, _ := strings.Cut(strings.TrimSpace(line), "=")
 		switch k {
 		case "ip":
 			t.IP = v
@@ -210,7 +239,7 @@ func Check(ctx context.Context, bridge *routing.Bridge) (Trace, error) {
 			t.Warp = v
 		}
 	}
-	if t.IP == "" {
+	if net.ParseIP(t.IP) == nil {
 		return t, errors.New("unexpected trace response")
 	}
 	return t, nil
@@ -235,7 +264,7 @@ func dialSOCKS(ctx context.Context, proxy, user, pass, addr string) (net.Conn, e
 		return fail(err)
 	}
 	resp := make([]byte, 2)
-	if _, err := io.ReadFull(conn, resp); err != nil || resp[1] != 2 {
+	if _, err := io.ReadFull(conn, resp); err != nil || resp[0] != 5 || resp[1] != 2 {
 		return fail(errors.New("socks: password auth refused"))
 	}
 	buf = append(buf, 1, byte(len(user)))
@@ -245,7 +274,7 @@ func dialSOCKS(ctx context.Context, proxy, user, pass, addr string) (net.Conn, e
 	if _, err := conn.Write(buf); err != nil {
 		return fail(err)
 	}
-	if _, err := io.ReadFull(conn, resp); err != nil || resp[1] != 0 {
+	if _, err := io.ReadFull(conn, resp); err != nil || resp[0] != 1 || resp[1] != 0 {
 		return fail(errors.New("socks: bad credentials"))
 	}
 	host, portStr, err := net.SplitHostPort(addr)
@@ -263,6 +292,9 @@ func dialSOCKS(ctx context.Context, proxy, user, pass, addr string) (net.Conn, e
 	if _, err := io.ReadFull(conn, head); err != nil {
 		return fail(err)
 	}
+	if head[0] != 5 || head[2] != 0 {
+		return fail(errors.New("invalid socks reply"))
+	}
 	if head[1] != 0 {
 		return fail(fmt.Errorf("socks: connect failed (%d)", head[1]))
 	}
@@ -278,6 +310,8 @@ func dialSOCKS(ctx context.Context, proxy, user, pass, addr string) (net.Conn, e
 			return fail(err)
 		}
 		skip = int(l[0])
+	default:
+		return fail(errors.New("invalid socks address type"))
 	}
 	if _, err := io.ReadFull(conn, make([]byte, skip+2)); err != nil {
 		return fail(err)
@@ -298,4 +332,20 @@ func NextEndpoint(ep string) string {
 	}
 	i := slices.Index(Ports, p)
 	return net.JoinHostPort(h, Ports[(i+1)%len(Ports)])
+}
+func CheckWARP(ctx context.Context, b *routing.Bridge) (Trace, error) {
+	if b == nil || b.Port <= 0 {
+		return Trace{}, errors.New("missing WARP bridge")
+	}
+	t, err := Check(ctx, b)
+	if err != nil {
+		return t, err
+	}
+	return t, t.validateWARP()
+}
+func (t Trace) validateWARP() error {
+	if t.Warp != "on" && t.Warp != "plus" {
+		return errors.New("Cloudflare trace did not confirm WARP")
+	}
+	return nil
 }

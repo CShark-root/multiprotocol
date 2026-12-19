@@ -47,9 +47,67 @@ type Adapter struct {
 
 	mu      sync.Mutex
 	current []byte
-	cancel  context.CancelFunc
-	lns     []net.Listener
+	lns     []*binding
 	lastErr string
+}
+
+type binding struct {
+	net.Listener
+	ctx    context.Context
+	cancel context.CancelFunc
+	config Listener // protected by Adapter.mu
+}
+
+func (b *binding) Close() error {
+	b.cancel()
+	return b.Listener.Close()
+}
+
+func decode(cfg []byte) (Config, error) {
+	var c Config
+	if cfg == nil {
+		return c, nil
+	}
+	if err := json.Unmarshal(cfg, &c); err != nil {
+		return c, err
+	}
+	if len(c.Listeners) == 0 {
+		return c, errors.New("empty SNI listener list")
+	}
+	seen := map[string]bool{}
+	for _, l := range c.Listeners {
+		if l.Listen == "" || seen[l.Listen] {
+			return c, fmt.Errorf("invalid or duplicate SNI listener %q", l.Listen)
+		}
+		seen[l.Listen] = true
+	}
+	return c, nil
+}
+
+// ReleaseRemoved frees only the ports returning to other cores before they bind.
+func (a *Adapter) ReleaseRemoved(cfg []byte) error {
+	c, err := decode(cfg)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err != nil {
+		a.lastErr = err.Error()
+		return err
+	}
+	keep := map[string]bool{}
+	for _, l := range c.Listeners {
+		keep[l.Listen] = true
+	}
+	active := a.lns[:0]
+	for _, b := range a.lns {
+		if keep[b.config.Listen] {
+			active = append(active, b)
+		} else {
+			b.Close()
+			a.current = nil
+		}
+	}
+	a.lns = active
+	return nil
 }
 
 func New(log *slog.Logger) *Adapter { return &Adapter{log: log} }
@@ -60,39 +118,61 @@ func (a *Adapter) Name() string { return "sniproxy" }
 func (a *Adapter) Apply(_ context.Context, cfg []byte) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if bytes.Equal(cfg, a.current) && (cfg == nil || a.lns != nil) {
-		return nil
-	}
-	a.stopLocked()
-	a.current = cfg
 	if cfg == nil {
+		a.stopLocked()
+		a.current = nil
+		a.lastErr = ""
 		return nil
 	}
-	var c Config
-	if err := json.Unmarshal(cfg, &c); err != nil {
+	if bytes.Equal(cfg, a.current) && len(a.lns) > 0 {
+		a.lastErr = ""
+		return nil
+	}
+	c, err := decode(cfg)
+	if err != nil {
+		a.lastErr = err.Error()
 		return err
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	a.cancel = cancel
+	old := map[string]*binding{}
+	for _, b := range a.lns {
+		old[b.config.Listen] = b
+	}
+	var next, added []*binding
 	for _, l := range c.Listeners {
+		if b := old[l.Listen]; b != nil {
+			next = append(next, b)
+			delete(old, l.Listen)
+			continue
+		}
 		ln, err := net.Listen("tcp", l.Listen)
 		if err != nil {
-			a.stopLocked()
+			for _, b := range added {
+				b.Close()
+			}
 			a.lastErr = err.Error()
 			return fmt.Errorf("listen %s: %w", l.Listen, err)
 		}
-		a.lns = append(a.lns, ln)
-		go a.serve(ctx, ln, l)
+		ctx, cancel := context.WithCancel(context.Background())
+		b := &binding{Listener: ln, ctx: ctx, cancel: cancel}
+		added = append(added, b)
+		next = append(next, b)
+	}
+	for i, b := range next {
+		b.config = c.Listeners[i]
+	}
+	for _, b := range old {
+		b.Close()
+	}
+	a.lns = next
+	a.current = bytes.Clone(cfg)
+	for _, b := range added {
+		go a.serve(b)
 	}
 	a.lastErr = ""
 	return nil
 }
 
 func (a *Adapter) stopLocked() {
-	if a.cancel != nil {
-		a.cancel()
-		a.cancel = nil
-	}
 	for _, ln := range a.lns {
 		ln.Close()
 	}
@@ -113,26 +193,36 @@ func (a *Adapter) Health(context.Context) agent.HealthStatus {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	// В списке ядер виден, только когда действительно делит порт.
-	return agent.HealthStatus{Installed: a.current != nil, Running: len(a.lns) > 0, Version: "builtin", Message: a.lastErr}
+	return agent.HealthStatus{Installed: len(a.lns) > 0 || a.lastErr != "", Running: len(a.lns) > 0, Version: "builtin", Message: a.lastErr}
 }
 
-func (a *Adapter) serve(ctx context.Context, ln net.Listener, l Listener) {
+func (a *Adapter) serve(ln *binding) {
 	for {
 		c, err := ln.Accept()
 		if err != nil {
-			if ctx.Err() == nil {
-				a.log.Warn("sniproxy accept", "err", err)
+			if errors.Is(err, net.ErrClosed) {
+				return
 			}
-			return
+			a.log.Warn("sniproxy accept", "err", err)
+			time.Sleep(250 * time.Millisecond)
+			continue
 		}
-		go a.handle(ctx, c, l)
+		a.mu.Lock()
+		l := ln.config
+		a.mu.Unlock()
+		go a.handle(ln.ctx, c, l)
 	}
 }
 
 func (a *Adapter) handle(ctx context.Context, c net.Conn, l Listener) {
 	defer c.Close()
+	stopClient := context.AfterFunc(ctx, func() { c.Close() })
+	defer stopClient()
 	c.SetReadDeadline(time.Now().Add(10 * time.Second))
 	hello, sni := readHello(c)
+	if ctx.Err() != nil || len(hello) == 0 {
+		return
+	}
 	c.SetReadDeadline(time.Time{})
 	route := l.Default
 	for _, r := range l.Routes {
@@ -148,6 +238,8 @@ func (a *Adapter) handle(ctx context.Context, c net.Conn, l Listener) {
 		return
 	}
 	defer up.Close()
+	stopUpstream := context.AfterFunc(ctx, func() { up.Close() })
+	defer stopUpstream()
 	if route.ProxyProtocol {
 		if _, err := io.WriteString(up, proxyV1(c.RemoteAddr(), c.LocalAddr())); err != nil {
 			return
@@ -191,8 +283,8 @@ func readHello(r io.Reader) ([]byte, string) {
 	var hs []byte // содержимое записей handshake
 	for len(buf) < 64<<10 {
 		head := make([]byte, 5)
-		if _, err := io.ReadFull(r, head); err != nil {
-			return append(buf, head...), ""
+		if got, err := io.ReadFull(r, head); err != nil {
+			return append(buf, head[:got]...), ""
 		}
 		buf = append(buf, head...)
 		if head[0] != 0x16 { // не TLS handshake
@@ -200,8 +292,8 @@ func readHello(r io.Reader) ([]byte, string) {
 		}
 		n := int(binary.BigEndian.Uint16(head[3:5]))
 		body := make([]byte, n)
-		if _, err := io.ReadFull(r, body); err != nil {
-			return append(buf, body...), ""
+		if got, err := io.ReadFull(r, body); err != nil {
+			return append(buf, body[:got]...), ""
 		}
 		buf = append(buf, body...)
 		hs = append(hs, body...)

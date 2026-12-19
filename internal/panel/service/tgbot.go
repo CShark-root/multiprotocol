@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -67,14 +68,16 @@ var botCommands = []telegram.Command{
 func (b *Bot) Run(ctx context.Context) {
 	var offset int64
 	token := ""
+	var chatID int64
 	for ctx.Err() == nil {
 		s := b.d.Notifier.Get(ctx)
-		if !s.Control || !b.d.Notifier.ready(s) {
+		if !s.Control || s.ChatID <= 0 || !b.d.Notifier.ready(s) {
+			b.menu, b.wiz = 0, nil
 			sleep(ctx, 20*time.Second)
 			continue
 		}
-		if s.Token != token { // новый бот начинает с чистого листа
-			token, offset, b.menu, b.wiz = s.Token, 0, 0, nil
+		if s.Token != token || s.ChatID != chatID {
+			token, chatID, offset, b.menu, b.wiz = s.Token, s.ChatID, 0, 0, nil
 		}
 		bot := telegram.New(s.Token)
 		if b.cmdsFor != s.Token {
@@ -91,10 +94,70 @@ func (b *Bot) Run(ctx context.Context) {
 			continue
 		}
 		for _, u := range ups {
+			allowed, err := b.claimUpdate(ctx, s, u)
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				b.d.Log.Warn("telegram command state", "err", err)
+				sleep(ctx, 5*time.Second)
+				break // leave this update unacknowledged for retry
+			}
 			offset = u.ID + 1
-			b.handle(ctx, bot, s, u)
+			if allowed {
+				b.handle(ctx, bot, s, u)
+			}
 		}
 	}
+}
+
+// A long poll may outlive its settings. Serialize admission with settings
+// changes and reserve each button press before executing its side effects.
+func (b *Bot) claimUpdate(ctx context.Context, polled TelegramSettings, u telegram.Update) (bool, error) {
+	var chat int64
+	switch {
+	case u.Message != nil:
+		chat = u.Message.Chat.ID
+	case u.Callback != nil && u.Callback.Message != nil && u.Callback.ID != "":
+		chat = u.Callback.Message.Chat.ID
+	default:
+		return false, nil
+	}
+	if chat <= 0 || chat != polled.ChatID || !polled.Control || !b.d.Notifier.ready(polled) {
+		return false, nil
+	}
+	n := b.d.Notifier
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	var current TelegramSettings
+	if _, err := n.store.GetSetting(ctx, telegramKey, &current); err != nil {
+		return false, err
+	}
+	if !current.Control || current.Token != polled.Token || current.ChatID != chat {
+		b.menu, b.wiz = 0, nil
+		return false, nil
+	}
+	if u.Callback == nil {
+		return true, nil
+	}
+	const key = "telegram_callback_receipts"
+	var recent []string
+	if _, err := n.store.GetSetting(ctx, key, &recent); err != nil {
+		return false, err
+	}
+	botID, _, _ := strings.Cut(current.Token, ":")
+	receipt := botID + ":" + u.Callback.ID
+	if slices.Contains(recent, receipt) {
+		return false, nil
+	}
+	recent = append(recent, receipt)
+	if len(recent) > 128 {
+		recent = recent[len(recent)-128:]
+	}
+	if err := n.store.SetSetting(ctx, key, recent); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func sleep(ctx context.Context, d time.Duration) {
@@ -211,34 +274,35 @@ func (b *Bot) act(ctx context.Context, bot *telegram.Bot, s TelegramSettings, da
 		return "Трафик сброшен"
 	case "t":
 		*data = card
-		u, err := users.Get(ctx, id)
+		enabled, err := users.store.ToggleUser(ctx, id, users.Now())
 		if err != nil {
-			return "Пользователь не найден"
-		}
-		in := inputOf(u)
-		in.Enabled = !u.Enabled
-		if _, err := users.Update(ctx, 0, id, in); err != nil {
 			return "Не получилось: " + err.Error()
 		}
-		if in.Enabled {
+		users.audit(ctx, 0, "user.update", id, map[string]bool{"enabled": enabled})
+		users.changed()
+		if enabled {
 			return "Включён"
 		}
 		return "Выключен"
 	case "L": // L:<id>:<ГБ>, 0 — без лимита
 		*data = card
-		u, err := users.Get(ctx, id)
-		if err != nil {
-			return "Пользователь не найден"
+		if len(parts) != 3 {
+			return "Неверный лимит"
 		}
-		in := inputOf(u)
-		in.TrafficLimit = int64(arg(2)) << 30
-		if _, err := users.Update(ctx, 0, id, in); err != nil {
+		gb, err := strconv.ParseUint(parts[2], 10, 33)
+		if err != nil {
+			return "Неверный лимит"
+		}
+		limit := int64(gb) << 30
+		if err := users.store.SetUserTrafficLimit(ctx, id, limit, users.Now()); err != nil {
 			return "Не получилось: " + err.Error()
 		}
-		if in.TrafficLimit == 0 {
+		users.audit(ctx, 0, "user.update", id, map[string]int64{"trafficLimit": limit})
+		users.changed()
+		if limit == 0 {
 			return "Лимит снят"
 		}
-		return fmt.Sprintf("Лимит %d ГБ", arg(2))
+		return fmt.Sprintf("Лимит %d ГБ", gb)
 	case "s":
 		*data = card
 		u, err := users.Get(ctx, id)
@@ -306,7 +370,9 @@ func (b *Bot) act(ctx context.Context, bot *telegram.Bot, s TelegramSettings, da
 		if b.d.Nodes == nil {
 			return ""
 		}
-		b.d.Nodes.Command(id, nodeproto.CmdRestartCores)
+		if err := b.d.Nodes.Command(ctx, id, nodeproto.CmdRestartCores); err != nil {
+			return "Не удалось поставить команду в очередь"
+		}
 		return "Команда отправлена"
 	case "wc":
 		*data = "mt"
@@ -363,13 +429,6 @@ func (b *Bot) checkWarp(ctx context.Context) string {
 		return "WARP работает, выход " + through.IP
 	}
 	return "Через WARP не пошло (warp=" + through.Warp + ")"
-}
-
-func inputOf(u store.User) UserInput {
-	return UserInput{
-		Name: u.Name, Note: u.Note, Enabled: u.Enabled, TrafficLimit: u.TrafficLimit, ResetPeriod: u.ResetPeriod,
-		ExpireAt: u.ExpireAt, AmneziaKey: u.AmneziaKey, SubHidden: u.SubHidden,
-	}
 }
 
 func btn(text, data string) telegram.Button { return telegram.Button{Text: text, Data: data} }

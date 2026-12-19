@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -41,7 +42,7 @@ func (s *server) online(w http.ResponseWriter, r *http.Request) {
 // onlineNow returns who is connected right now. A core that fails to answer
 // is logged and skipped, so one broken core does not hide the others.
 func (s *server) onlineNow(r *http.Request) ([]onlineDTO, error) {
-	if s.Agent == nil {
+	if s.Agent == nil && s.Nodes == nil {
 		return []onlineDTO{}, nil
 	}
 	c := s.onlineCache
@@ -49,13 +50,17 @@ func (s *server) onlineNow(r *http.Request) ([]onlineDTO, error) {
 	defer c.mu.Unlock()
 	if time.Since(c.at) < onlineTTL && c.list != nil {
 		s.applyOnlineRates(c.list)
-		return c.list, nil
+		return slices.Clone(c.list), nil
 	}
-	m, err := s.Agent.Online(r.Context())
+	var m map[string]agent.OnlineEntry
+	var err error
+	if s.Agent != nil {
+		m, err = s.Agent.Online(r.Context())
+	}
 	m = service.MergeOnline(m, s.Nodes)
 	c.list, c.at = toOnlineDTO(m), time.Now()
 	s.applyOnlineRates(c.list)
-	return c.list, err
+	return slices.Clone(c.list), err
 }
 
 func (s *server) applyOnlineRates(list []onlineDTO) {
@@ -115,8 +120,8 @@ func (s *server) userTrafficMinutes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := s.Users.Now().Local()
-	last := now.Truncate(time.Minute)
-	first := last.Add(-24*time.Hour + time.Minute)
+	end := now.Truncate(time.Minute).Add(time.Minute)
+	first := end.Add(-24 * time.Hour)
 	if day := r.URL.Query().Get("day"); day != "" {
 		var err error
 		first, err = time.ParseInLocation(time.DateOnly, day, now.Location())
@@ -124,23 +129,28 @@ func (s *server) userTrafficMinutes(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "bad_day", "day must be YYYY-MM-DD and not in the future")
 			return
 		}
-		last = first.Add(24*time.Hour - time.Minute)
+		end = first.AddDate(0, 0, 1)
 	}
-	rows, err := s.Store.TrafficByMinute(r.Context(), id, first.Unix())
+	rows, err := s.Store.TrafficByMinute(r.Context(), id, first.Unix(), end.Unix())
 	if err != nil {
 		s.handleError(w, r, err)
 		return
 	}
-	byMinute := make(map[int64]store.MinuteTraffic, len(rows))
-	for _, row := range rows {
-		byMinute[row.Minute] = row
-	}
-	out := make([]store.MinuteTraffic, 24*60)
+	writeJSON(w, http.StatusOK, fillMinutes(rows, first, end))
+}
+
+func fillMinutes(rows []store.MinuteTraffic, first, end time.Time) []store.MinuteTraffic {
+	out := make([]store.MinuteTraffic, end.Sub(first)/time.Minute)
 	for i := range out {
-		minute := first.Add(time.Duration(i) * time.Minute).Unix()
-		out[i] = store.MinuteTraffic{Minute: minute, Up: byMinute[minute].Up, Down: byMinute[minute].Down}
+		out[i].Minute = first.Unix() + int64(i)*60
 	}
-	writeJSON(w, http.StatusOK, out)
+	for _, row := range rows {
+		offset := row.Minute - first.Unix()
+		if offset >= 0 && offset%60 == 0 && offset/60 < int64(len(out)) {
+			out[offset/60] = row
+		}
+	}
+	return out
 }
 
 // a chart has no gaps. ?days= picks the window (1-366, default 30).

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"panel/internal/panel/config"
 	"panel/internal/panel/store"
 )
 
@@ -21,7 +22,23 @@ func TestRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	st.CreateUser(ctx, store.UserFields{Name: "phone", Enabled: true}, "tok", "uuid", time.Now())
-	os.WriteFile(filepath.Join(src, "panel.json"), []byte(`{"listen":":1"}`), 0o600)
+	if err := config.Save(src, config.Config{Listen: ":1234", BasePath: "paneltest", SubPath: "subtest123", PublicHost: "example.org", Decoy: config.DecoyNotFound}); err != nil {
+		t.Fatal(err)
+	}
+	admin, err := st.CreateFirstAdmin(ctx, "admin", "hash", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateSession(ctx, store.Session{AdminID: admin.ID, TokenHash: "old"}, admin.AuthVersion); err != nil {
+		t.Fatal(err)
+	}
+	node, err := st.CreateNode(ctx, "n", "example.org", "hash", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.QueueNodeCommand(ctx, node.ID, "restart"); err != nil {
+		t.Fatal(err)
+	}
 	var buf bytes.Buffer
 	if err := Write(ctx, st, src, &buf); err != nil {
 		t.Fatal(err)
@@ -30,6 +47,12 @@ func TestRoundTrip(t *testing.T) {
 
 	dst := t.TempDir()
 	os.WriteFile(filepath.Join(dst, "panel.json"), []byte("old"), 0o600)
+	if _, err := Restore(bytes.NewReader(buf.Bytes()[:buf.Len()-4]), dst); err == nil {
+		t.Fatal("accepted a truncated gzip trailer")
+	}
+	if b, err := os.ReadFile(filepath.Join(dst, "panel.json")); err != nil || string(b) != "old" {
+		t.Fatal("truncated archive changed the live settings")
+	}
 	got, err := Restore(bytes.NewReader(buf.Bytes()), dst)
 	if err != nil || len(got) != 3 {
 		t.Fatalf("restored %v, %v", got, err)
@@ -42,6 +65,12 @@ func TestRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st2.Close()
+	if _, err := st2.SessionByHash(ctx, "old"); err != store.ErrNotFound {
+		t.Fatalf("restored session: %v", err)
+	}
+	if cmd, _, err := st2.NextNodeCommand(ctx, node.ID); err != nil || cmd != "" {
+		t.Fatalf("restored command %q: %v", cmd, err)
+	}
 	if users, _ := st2.ListUsers(ctx); len(users) != 1 || users[0].Name != "phone" {
 		t.Fatalf("users after restore: %+v", users)
 	}
@@ -58,7 +87,10 @@ func TestRestoreIgnoresForeignPaths(t *testing.T) {
 	tw.Close()
 	gz.Close()
 	dst := t.TempDir()
-	got, _ := Restore(&buf, dst)
+	got, err := unpack(&buf, dst)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(got) != 1 || got[0] != "panel.db" {
 		t.Fatalf("restored %v", got)
 	}
@@ -81,5 +113,77 @@ func TestEncryptRoundTrip(t *testing.T) {
 	}
 	if _, err := Encrypt(plain, "short"); err == nil {
 		t.Fatal("accepted a short password")
+	}
+}
+
+func TestRestoreRejectsIncompleteBackupBeforeWriting(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "panel.json")
+	if err := os.WriteFile(path, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	if err := tw.WriteHeader(&tar.Header{Name: "panel.json", Size: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write([]byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Restore(&buf, dir); err == nil {
+		t.Fatal("accepted archive without database")
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != "original" {
+		t.Fatalf("changed live settings: %q, %v", b, err)
+	}
+}
+
+func TestRestoreRollsBackOnFileConflict(t *testing.T) {
+	dir, stage := t.TempDir(), t.TempDir()
+	path := filepath.Join(dir, dbName)
+	if err := os.WriteFile(path, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "master.key"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := installSnapshot(stage, dir, []string{dbName, "master.key"}); err == nil {
+		t.Fatal("expected conflict")
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != "original" {
+		t.Fatalf("failed rollback: %q, %v", b, err)
+	}
+}
+
+func TestRecoverInterruptedRestore(t *testing.T) {
+	dir := t.TempDir()
+	for name, value := range map[string]string{
+		restoreMarker:             `{"panel.db":true,"master.key":true,"panel.json":false}`,
+		"panel.db.before-restore": "old db", "master.key.before-restore": "old key", "panel.db": "partial", "panel.json": "new",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := Recover(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, want := range map[string]string{"panel.db": "old db", "master.key": "old key"} {
+		b, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil || string(b) != want {
+			t.Fatalf("%s: %q, %v", name, b, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "panel.json")); !os.IsNotExist(err) {
+		t.Fatal("partial settings remain")
 	}
 }

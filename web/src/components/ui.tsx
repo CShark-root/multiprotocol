@@ -1,5 +1,7 @@
 import { useEffect, useId, useRef, useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes } from 'react'
 import { createPortal } from 'react-dom'
+import { X } from 'lucide-react'
+import { useTranslation } from 'react-i18next'
 import { cn } from '@/lib/utils'
 
 type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger'
@@ -19,11 +21,12 @@ export function Button({
 }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: ButtonVariant; size?: 'sm' | 'md' | 'icon' }) {
   return (
     <button
+      type="button"
       className={cn(
         'inline-flex items-center justify-center gap-2 rounded-xl font-medium transition disabled:pointer-events-none disabled:opacity-50 cursor-pointer',
-        size === 'md' && 'h-10 px-4 text-sm',
-        size === 'sm' && 'h-8 px-3 text-sm',
-        size === 'icon' && 'h-9 w-9',
+        size === 'md' && 'min-h-10 px-4 py-2 text-sm',
+        size === 'sm' && 'min-h-8 px-3 py-1 text-sm',
+        size === 'icon' && 'h-9 w-9 shrink-0',
         buttonVariants[variant],
         className,
       )}
@@ -82,7 +85,7 @@ export function Field({
       </label>
       {children(id)}
       {error ? (
-        <p className="text-xs text-destructive">{error}</p>
+        <p role="alert" className="text-xs text-destructive">{error}</p>
       ) : hint ? (
         <p className="text-xs text-muted-foreground">{hint}</p>
       ) : null}
@@ -144,18 +147,23 @@ export function Badge({ tone, children }: { tone: keyof typeof badgeTones; child
 /** Modal built on <dialog>: focus trapping, Esc and the top layer for free. */
 export function Dialog({
   open,
+  busy = false,
   onClose,
   title,
   description,
   children,
 }: {
   open: boolean
+  busy?: boolean
   onClose: () => void
   title: string
   description?: string
   children: ReactNode
 }) {
   const ref = useRef<HTMLDialogElement>(null)
+  const { t } = useTranslation()
+  const titleId = useId()
+  const descriptionId = useId()
   useEffect(() => {
     const d = ref.current
     if (!d) return
@@ -165,19 +173,27 @@ export function Dialog({
   return (
     <dialog
       ref={ref}
+      aria-labelledby={titleId}
+      aria-busy={busy}
+      aria-describedby={description ? descriptionId : undefined}
       onCancel={(e) => {
         e.preventDefault()
-        onClose()
+        if (!busy) onClose()
       }}
       onClick={(e) => {
-        if (e.target === ref.current) onClose()
+        if (!busy && e.target === ref.current) onClose()
       }}
       className="m-auto w-[min(32rem,calc(100vw-2rem))] rounded-2xl border bg-card p-0 text-foreground shadow-xl"
     >
       {open && (
-        <div className="p-6">
-          <h2 className="text-lg font-semibold">{title}</h2>
-          {description && <p className="mt-1 text-sm text-muted-foreground">{description}</p>}
+        <div className="p-4 sm:p-6">
+          <div className="flex items-start justify-between gap-3">
+            <h2 id={titleId} className="min-w-0 text-lg font-semibold wrap-anywhere">{title}</h2>
+            <Button disabled={busy} variant="ghost" size="icon" className="-mt-1 -mr-1" aria-label={t('common.close')} title={t('common.close')} onClick={onClose}>
+              <X className="size-4" aria-hidden="true" />
+            </Button>
+          </div>
+          {description && <p id={descriptionId} className="mt-1 text-sm text-muted-foreground wrap-anywhere">{description}</p>}
           <div className="mt-5">{children}</div>
         </div>
       )}
@@ -309,7 +325,7 @@ export function UsageRing({ part, size = 26 }: { part: number | null; size?: num
 // RowMenu — меню «⋯» в строке таблицы. Рисуется поверх страницы (портал),
 // чтобы его не обрезал край таблицы, и открывается вверх, если внизу мало
 // места. Закрывается по щелчку вне, по Esc и при прокрутке.
-export function RowMenu({ label, items }: { label: string; items: { label: string; icon?: ReactNode; danger?: boolean; onClick: () => void }[] }) {
+export function RowMenu({ label, items }: { label: string; items: { label: string; icon?: ReactNode; danger?: boolean; disabled?: boolean; onClick: () => void }[] }) {
   const [pos, setPos] = useState<{ top: number; right: number; up: boolean } | null>(null)
   const btn = useRef<HTMLDivElement>(null)
   const menu = useRef<HTMLDivElement>(null)
@@ -354,12 +370,13 @@ export function RowMenu({ label, items }: { label: string; items: { label: strin
               <button
                 key={it.label}
                 role="menuitem"
+                disabled={it.disabled}
                 type="button"
                 onClick={() => {
                   setPos(null)
                   it.onClick()
                 }}
-                className={cn('flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm hover:bg-muted', it.danger && 'text-destructive')}
+                className={cn('flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50', it.danger && 'text-destructive')}
               >
                 {it.icon}
                 {it.label}

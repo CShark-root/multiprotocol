@@ -2,14 +2,70 @@ package journal
 
 import (
 	"context"
+	"database/sql"
 	"io"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"panel/internal/panel/store"
 )
+
+func TestJournalRetry(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "p.db")
+	st, err := store.Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Exec("CREATE TRIGGER broken BEFORE INSERT ON logs BEGIN SELECT RAISE(ABORT,'test'); END"); err != nil {
+		t.Fatal(err)
+	}
+	h := NewHub(st)
+	for range 501 {
+		h.publish(store.LogEntry{TS: time.Now(), Source: "panel", Level: "info", Msg: "retry"})
+	}
+	done := make(chan struct{})
+	go func() { h.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	deadline := time.Now().Add(5 * time.Second)
+	for len(h.in) > 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(h.in) > 0 {
+		t.Fatal("queue blocked")
+	}
+	if _, err = db.Exec("DROP TRIGGER broken"); err != nil {
+		t.Fatal(err)
+	}
+	for time.Now().Before(deadline) {
+		var count int
+		if err = db.QueryRow("SELECT count(*) FROM logs").Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count == 501 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("failed batch was not retried")
+}
+
+func TestJournalUTF8(t *testing.T) {
+	if !utf8.ValidString(clean("a" + strings.Repeat("я", maxMsgBytes))) {
+		t.Fatal("truncated rune")
+	}
+}
 
 func TestHandlerCapturesAndPersists(t *testing.T) {
 	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "p.db"))

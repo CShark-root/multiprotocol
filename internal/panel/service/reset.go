@@ -27,8 +27,7 @@ func PeriodStart(now time.Time, period string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// applyResets zeroes the counters of users whose reset period has rolled
-// over since their last reset, updating users in place.
+// applyResets updates each user in place when a new quota period begins.
 func (s *Syncer) applyResets(ctx context.Context, users []store.User, now time.Time) {
 	for i := range users {
 		u := &users[i]
@@ -36,14 +35,23 @@ func (s *Syncer) applyResets(ctx context.Context, users []store.User, now time.T
 		if !ok || !u.LastResetAt.Before(start) {
 			continue
 		}
-		if err := s.store.ResetTraffic(ctx, u.ID, now); err != nil {
+		used, changed, err := s.store.RollTrafficPeriod(ctx, *u, start, now)
+		if err != nil {
 			s.log.Warn("periodic traffic reset", "user", u.ID, "err", err)
 			continue
 		}
-		if u.TrafficUsed > 0 {
-			s.events.Add(ctx, EventUserReset, "info", u.ID, "", map[string]any{"name": u.Name, "bytes": u.TrafficUsed})
+		if !changed {
+			if fresh, err := s.store.GetUser(ctx, u.ID); err == nil {
+				*u = fresh
+			} else {
+				u.Enabled = false
+			}
+			continue
 		}
-		u.TrafficUsed, u.LastResetAt = 0, now
+		if u.TrafficUsed > used {
+			s.events.Add(ctx, EventUserReset, "info", u.ID, "", map[string]any{"name": u.Name, "bytes": u.TrafficUsed - used})
+		}
+		u.TrafficUsed, u.LastResetAt = used, start
 	}
 }
 
@@ -63,23 +71,17 @@ func (s *Users) Extend(ctx context.Context, adminID, id int64, days int) (store.
 	if days < 1 || days > 3660 {
 		return store.User{}, validate.Fail("days", "1-3660")
 	}
-	u, err := s.store.GetUser(ctx, id)
+	u, err := s.store.ExtendAccess(ctx, id, days, s.now())
+	if err == store.ErrExpiryRange {
+		return store.User{}, validate.Fail("days", "expiry cannot exceed year 9999")
+	}
 	if err != nil {
 		return store.User{}, err
 	}
 	if u.ExpireAt == nil {
 		return u, nil
 	}
-	now := s.now()
-	from := *u.ExpireAt
-	if from.Before(now) {
-		from = now
-	}
-	next := from.AddDate(0, 0, days).UTC().Truncate(time.Second)
-	if err := s.store.SetExpire(ctx, id, &next, now); err != nil {
-		return store.User{}, err
-	}
-	s.audit(ctx, adminID, "user.extend", id, map[string]any{"days": days, "expireAt": next})
+	s.audit(ctx, adminID, "user.extend", id, map[string]any{"days": days, "expireAt": *u.ExpireAt})
 	s.changed()
-	return s.store.GetUser(ctx, id)
+	return u, nil
 }

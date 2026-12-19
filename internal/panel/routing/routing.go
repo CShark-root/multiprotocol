@@ -7,7 +7,9 @@ package routing
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -101,12 +103,14 @@ const (
 )
 
 type WarpSettings struct {
-	Mode    string       `json:"mode"`
-	Account *WarpAccount `json:"account,omitempty"`
+	Alternate *WarpAccount `json:"alternate,omitempty"`
+	Mode      string       `json:"mode"`
+	Account   *WarpAccount `json:"account,omitempty"`
 }
 
 // WarpAccount is a registered Cloudflare WARP device.
 type WarpAccount struct {
+	Masque        string    `json:"masque,omitempty"`
 	ID            string    `json:"id"`
 	Token         string    `json:"token"`
 	License       string    `json:"license"`
@@ -294,18 +298,14 @@ func NormalizeMatch(s string) (string, bool) {
 	if s == "" {
 		return "", false
 	}
-	kind, val, ok := strings.Cut(s, ":")
-	if ok && !strings.Contains(s, "/") && strings.Count(s, ":") > 1 {
-		ok = false // an IPv6 address, not a prefix
+	if p, err := netip.ParsePrefix(s); err == nil {
+		return p.Masked().String(), true
 	}
+	if a, err := netip.ParseAddr(s); err == nil {
+		return a.String(), a.Zone() == ""
+	}
+	kind, val, ok := strings.Cut(s, ":")
 	if !ok {
-		if _, err := netip.ParsePrefix(s); err == nil {
-			p, _ := netip.ParsePrefix(s)
-			return p.Masked().String(), true
-		}
-		if a, err := netip.ParseAddr(s); err == nil {
-			return a.String(), true
-		}
 		kind, val = "domain", s
 	}
 	kind = strings.ToLower(kind)
@@ -321,7 +321,7 @@ func NormalizeMatch(s string) (string, bool) {
 		return kind + ":" + val, len(val) > 0 && len(val) <= 100 && !strings.ContainsAny(val, " \t\"'")
 	case "regexp":
 		_, err := regexp.Compile(val)
-		return kind + ":" + val, err == nil && len(val) <= 300
+		return kind + ":" + val, err == nil && strings.TrimSpace(val) != "" && len(val) <= 300
 	}
 	return s, false
 }
@@ -507,30 +507,40 @@ func Normalize(s Settings, userExists func(int64) bool) (Settings, error) {
 type DNSServer struct {
 	URL  string // https://1.1.1.1/dns-query
 	Host string // 1.1.1.1 or dns.example
-	Addr string // ip:port to connect to, when the host is an IP
+	Addr string // host:port
+	Path string
 }
 
 func ParseCustomDNS(s string) (DNSServer, error) {
-	if a, err := netip.ParseAddr(s); err == nil {
+	if a, err := netip.ParseAddr(s); err == nil && a.Zone() == "" {
 		return DNSServer{Host: a.String(), Addr: netip.AddrPortFrom(a, 53).String()}, nil
 	}
-	if !strings.HasPrefix(s, "https://") || len(s) > 300 || strings.ContainsAny(s, " \t\n") {
-		return DNSServer{}, fmt.Errorf("bad dns")
+	bad := fmt.Errorf("bad dns")
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme != "https" || u.User != nil || strings.ContainsAny(s, " #\t\n\r") || strings.HasSuffix(u.Host, ":") {
+		return DNSServer{}, bad
 	}
-	rest := strings.TrimPrefix(s, "https://")
-	host, _, _ := strings.Cut(rest, "/")
-	if host == "" {
-		return DNSServer{}, fmt.Errorf("bad dns")
+	host := u.Hostname()
+	if net.ParseIP(host) == nil && (!domainRe.MatchString(host) || len(host) > 253 || strings.HasPrefix(u.Host, "[")) {
+		return DNSServer{}, bad
 	}
-	srv := DNSServer{URL: s, Host: host}
-	h := host
-	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
-		h, _, _ = strings.Cut(host, ":")
+	port := u.Port()
+	if port == "" {
+		port = "443"
 	}
-	if a, err := netip.ParseAddr(strings.Trim(h, "[]")); err == nil {
-		srv.Addr = netip.AddrPortFrom(a, 443).String()
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 {
+		return DNSServer{}, bad
 	}
-	return srv, nil
+	path := u.EscapedPath()
+	if path == "" {
+		path = "/dns-query"
+		u.Path = path
+	}
+	if u.RawQuery != "" {
+		path += "?" + u.RawQuery
+	}
+	return DNSServer{URL: u.String(), Host: host, Addr: net.JoinHostPort(host, port), Path: path}, nil
 }
 
 // Upstream returns the DNS server to use, or ok=false for the system
@@ -571,7 +581,10 @@ func (s Settings) Expand(email func(int64) string, has func(entry string) bool) 
 	defer func() { rules = available(rules, has) }()
 	warp := s.WarpUsable()
 	out := func(o string) string {
-		if o == WARP && !warp || strings.HasPrefix(o, OutPrefix) && !s.hasOutbound(o) {
+		if strings.HasPrefix(o, OutPrefix) && !s.hasOutbound(o) {
+			return Block
+		}
+		if o == WARP && !warp {
 			return Direct
 		}
 		return o
@@ -712,7 +725,8 @@ func normalizeDNSExtra(d *DNSSettings) error {
 				continue
 			}
 			n, ok := NormalizeMatch(m)
-			if !ok || strings.HasPrefix(n, "geoip:") || !strings.Contains(n, ":") {
+			kind, _, _ := strings.Cut(n, ":")
+			if !ok || !slices.Contains([]string{"domain", "full", "regexp", "keyword", "geosite"}, kind) {
 				return validate.Fail("dns.extra", "domains only (example.ru, geosite:category-ru): "+m)
 			}
 			if !slices.Contains(domains, n) {

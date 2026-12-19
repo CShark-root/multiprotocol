@@ -15,7 +15,7 @@ const cores = {
 } as const
 
 const realityProtocols: Protocol[] = ['vless', 'vless-sb', 'trojan']
-const certProtocols: Protocol[] = ['tuic', 'anytls']
+const certProtocols: Protocol[] = ['tuic', 'anytls', 'masque', 'masque-h2']
 
 function CoreBanners({ inbounds }: { inbounds: Inbound[] }) {
   const { t } = useTranslation()
@@ -112,7 +112,7 @@ export function InboundsPage() {
   const actions = (
     <div className="flex flex-wrap gap-2">
       {hasKit ? (
-        <Button variant="secondary" onClick={() => setRemovingKit(true)}>
+        <Button variant="secondary" onClick={() => { deleteKit.reset(); setRemovingKit(true) }}>
           <Trash2 className="h-4 w-4" />
           {t('inbounds.testKitRemove')}
         </Button>
@@ -134,6 +134,7 @@ export function InboundsPage() {
       <PageHeader title={t('inbounds.title')} subtitle={t('inbounds.subtitle')} actions={inbounds.data?.length ? actions : undefined} />
       {inbounds.data && <CoreBanners inbounds={inbounds.data} />}
       {createKit.isError && <Banner tone="danger" title={t('common.error')} text={(createKit.error as Error).message} />}
+      {toggle.isError && <Banner tone="danger" title={t('common.error')} text={toggle.error.message} />}
 
       {inbounds.isPending ? (
         <p className="text-sm text-muted-foreground">{t('common.loading')}</p>
@@ -166,7 +167,7 @@ export function InboundsPage() {
                   <Pencil className="h-4 w-4" />
                   {t('common.edit')}
                 </Button>
-                <Button variant="ghost" size="sm" onClick={() => setDeleting(ib)}>
+                <Button variant="ghost" size="sm" onClick={() => { remove.reset(); setDeleting(ib) }}>
                   <Trash2 className="h-4 w-4" />
                   {t('common.delete')}
                 </Button>
@@ -180,12 +181,14 @@ export function InboundsPage() {
 
       <Dialog
         open={deleting !== null}
+        busy={remove.isPending}
         onClose={() => setDeleting(null)}
         title={t('inbounds.deleteTitle', { name: deleting?.remark ?? '' })}
         description={t('inbounds.deleteText')}
       >
+        {remove.isError && <p role="alert" className="mb-3 text-sm text-destructive">{remove.error.message}</p>}
         <div className="flex justify-end gap-2">
-          <Button variant="secondary" onClick={() => setDeleting(null)}>
+          <Button variant="secondary" disabled={remove.isPending} onClick={() => setDeleting(null)}>
             {t('common.cancel')}
           </Button>
           <Button variant="danger" disabled={remove.isPending} onClick={() => deleting && remove.mutate(deleting)}>
@@ -194,9 +197,10 @@ export function InboundsPage() {
         </div>
       </Dialog>
 
-      <Dialog open={removingKit} onClose={() => setRemovingKit(false)} title={t('inbounds.testKitRemove')} description={t('inbounds.testKitRemoveText')}>
+      <Dialog open={removingKit} busy={deleteKit.isPending} onClose={() => setRemovingKit(false)} title={t('inbounds.testKitRemove')} description={t('inbounds.testKitRemoveText')}>
+        {deleteKit.isError && <p role="alert" className="mb-3 text-sm text-destructive">{deleteKit.error.message}</p>}
         <div className="flex justify-end gap-2">
-          <Button variant="secondary" onClick={() => setRemovingKit(false)}>
+          <Button variant="secondary" disabled={deleteKit.isPending} onClick={() => setRemovingKit(false)}>
             {t('common.cancel')}
           </Button>
           <Button variant="danger" disabled={deleteKit.isPending} onClick={() => deleteKit.mutate()}>
@@ -389,6 +393,11 @@ function InboundDialog({ inbound, onClose, onSaved }: { inbound: Inbound | null;
   const [form, setForm] = useState<InboundInput>(inbound ? toInput(inbound) : emptyInput)
   const p = form.protocol
   const spec = protocolSpecs[p]
+  function supportedApps(proto: Protocol) {
+    const transport = proto === p ? form.transport : protocolSpecs[proto].transports[0]
+    if (transport === 'xhttp') return proto === 'trojan' ? ['xray'] : ['xray', 'mihomo']
+    return protocolSpecs[proto].apps
+  }
   const suggest = useQuery({ queryKey: ['inbounds', 'suggest', p], queryFn: () => api.inbounds.suggest(p), enabled: !inbound, staleTime: 0 })
   const domainInfo = useQuery({ queryKey: ['domain'], queryFn: api.domain.get, staleTime: 60_000 })
   const nodes = useQuery({ queryKey: ['nodes'], queryFn: api.nodes.list, staleTime: 30_000 })
@@ -397,17 +406,22 @@ function InboundDialog({ inbound, onClose, onSaved }: { inbound: Inbound | null;
   const [advanced, setAdvanced] = useState(false)
   const [errors, setErrors] = useState<Record<string, string>>({})
   const set = <K extends keyof InboundInput>(k: K, v: InboundInput[K]) => setForm((f) => ({ ...f, [k]: v }))
-  const setProtocol = (np: Protocol) =>
+  const [portText, setPortText] = useState<string | null>(null)
+  const setProtocol = (np: Protocol) => {
+    if (np === p) return
+    setPortText(null)
+    setErrors({})
     setForm((f) => ({
-      ...f,
+      ...emptyInput,
+      nodeId: f.nodeId,
+      address: f.address,
+      remark: f.remark,
+      enabled: f.enabled,
       protocol: np,
       transport: protocolSpecs[np].transports[0],
-      port: 0,
-      serverName: '',
-      target: 'www.microsoft.com',
     }))
-
-  const port = form.port || suggest.data?.port || 443
+  }
+  const port = portText ?? String(form.port || suggest.data?.port || (p === 'wireguard' ? 51820 : 443))
   const save = useMutation({
     mutationFn: (input: InboundInput) => (inbound ? api.inbounds.update(inbound.id, input) : api.inbounds.create(input)),
     onSuccess: () => {
@@ -425,15 +439,19 @@ function InboundDialog({ inbound, onClose, onSaved }: { inbound: Inbound | null;
   function submit(e: FormEvent) {
     e.preventDefault()
     setErrors({})
-    save.mutate({ ...form, remark: form.remark.trim() || kindLabel(p, form.transport), port })
+    if (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) {
+      setErrors({ port: t('inbounds.invalidPort') })
+      return
+    }
+    save.mutate({ ...form, remark: form.remark.trim() || kindLabel(p, form.transport), port: Number(port) })
   }
 
   const num = (v: string) => Number(v.replace(/\D/g, '')) || 0
   const portHint = spec.network === 'udp' ? 'inbounds.udpPortHint' : spec.network === 'tcp+udp' ? 'inbounds.bothPortHint' : 'inbounds.portHint'
 
   return (
-    <Dialog open onClose={onClose} title={inbound ? t('inbounds.editTitle', { name: inbound.remark }) : t('inbounds.createTitle')}>
-      <form onSubmit={submit} className="max-h-[75vh] space-y-4 overflow-y-auto pr-1">
+    <Dialog open busy={save.isPending} onClose={onClose} title={inbound ? t('inbounds.editTitle', { name: inbound.remark }) : t('inbounds.createTitle')}>
+      <form inert={save.isPending} onSubmit={submit} className="max-h-[75vh] space-y-4 overflow-y-auto pr-1">
         {!inbound && (
           <div className="space-y-2">
             <div className="text-sm font-medium">{t('inbounds.protocol')}</div>
@@ -441,6 +459,7 @@ function InboundDialog({ inbound, onClose, onSaved }: { inbound: Inbound | null;
               {protocolOrder.map((proto) => (
                 <button
                   key={proto}
+                  aria-pressed={p === proto}
                   type="button"
                   onClick={() => setProtocol(proto)}
                   className={cn(
@@ -456,7 +475,7 @@ function InboundDialog({ inbound, onClose, onSaved }: { inbound: Inbound | null;
                   </div>
                   <div className="mt-0.5 text-xs text-muted-foreground">{t(`inbounds.protocols.${proto}.text`)}</div>
                   <div className="mt-1.5 text-[11px] font-medium text-accent-foreground">
-                    {t('connect.worksIn', { apps: protocolSpecs[proto].apps.map((a) => t(`inbounds.apps.${a}Short`)).join(', ') })}
+                    {t('connect.worksIn', { apps: supportedApps(proto).map((a) => t(`inbounds.apps.${a}Short`)).join(', ') })}
                   </div>
                 </button>
               ))}
@@ -500,7 +519,7 @@ function InboundDialog({ inbound, onClose, onSaved }: { inbound: Inbound | null;
             )}
           </Field>
           <Field label={t('inbounds.port')} error={errors.port}>
-            {(id) => <Input id={id} inputMode="numeric" value={String(port)} onChange={(e) => set('port', num(e.target.value))} />}
+            {(id) => <Input id={id} inputMode="numeric" value={port} onChange={(e) => setPortText(e.target.value)} />}
           </Field>
         </div>
         {!errors.port && <p className="-mt-2 text-xs text-muted-foreground">{t(portHint)}</p>}
@@ -650,7 +669,7 @@ function InboundDialog({ inbound, onClose, onSaved }: { inbound: Inbound | null;
           </div>
         )}
 
-        {spec.core === 'xray' && (
+        {spec.core === 'xray' && p !== 'wireguard' && (
           <ExpertSection protocol={p} transport={form.transport} value={form.expert} onChange={(v) => set('expert', v)} errors={errors} />
         )}
 

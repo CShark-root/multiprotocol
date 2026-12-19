@@ -3,12 +3,14 @@ package service
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"panel/internal/panel/backup"
@@ -54,23 +56,39 @@ var defaultNotify = []string{EventCoreDown, EventCoreUp, EventUserLimited, Event
 
 // Notifier sends events to Telegram and the daily backup.
 type Notifier struct {
-	store   *store.Store
-	dataDir string
-	host    string // shown in messages, to tell servers apart
-	log     *slog.Logger
-	mu      sync.Mutex
+	pending  chan store.Event
+	skipped  atomic.Uint64
+	store    *store.Store
+	dataDir  string
+	host     string // shown in messages, to tell servers apart
+	log      *slog.Logger
+	mu       sync.Mutex
+	backupMu sync.Mutex
+	events   *Events
 }
 
 func NewNotifier(st *store.Store, events *Events, dataDir, host string, log *slog.Logger) *Notifier {
-	n := &Notifier{store: st, dataDir: dataDir, host: host, log: log}
-	events.Listen(n.onEvent)
+	n := &Notifier{events: events, store: st, dataDir: dataDir, host: host, log: log}
+	n.pending = make(chan store.Event, 256)
+	events.Listen(n.enqueue)
 	return n
 }
 
 func (n *Notifier) Get(ctx context.Context) TelegramSettings {
-	s := TelegramSettings{Events: defaultNotify}
-	n.store.GetSetting(ctx, telegramKey, &s)
+	s, _ := n.Load(ctx)
 	return s
+}
+
+func (n *Notifier) Load(ctx context.Context) (TelegramSettings, error) {
+	var s TelegramSettings
+	ok, err := n.store.GetSetting(ctx, telegramKey, &s)
+	if err != nil {
+		return TelegramSettings{}, err
+	}
+	if !ok {
+		s.Events = slices.Clone(defaultNotify)
+	}
+	return s, nil
 }
 
 // Save stores the settings; empty token or backup password keep the saved
@@ -78,7 +96,13 @@ func (n *Notifier) Get(ctx context.Context) TelegramSettings {
 func (n *Notifier) Save(ctx context.Context, adminID int64, in TelegramSettings) (TelegramSettings, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	cur := n.Get(ctx)
+	cur, err := n.Load(ctx)
+	if err != nil {
+		return cur, err
+	}
+	if in.ChatID == 0 {
+		in.ChatID, in.ChatName = cur.ChatID, cur.ChatName
+	}
 	in.Token = strings.TrimSpace(in.Token)
 	if in.Token == "" {
 		in.Token = cur.Token
@@ -89,7 +113,13 @@ func (n *Notifier) Save(ctx context.Context, adminID int64, in TelegramSettings)
 	if in.BackupPassword == "" {
 		in.BackupPassword = cur.BackupPassword
 	}
-	if in.DailyBackup && len(in.BackupPassword) < 8 {
+	if (in.Control || in.DailyBackup) && !n.ready(in) {
+		return cur, validate.Fail("chatId", "save the token and find the chat first")
+	}
+	if in.Control && in.ChatID < 0 {
+		return cur, validate.Fail("chatId", "management requires a private chat")
+	}
+	if (in.DailyBackup || in.BackupPassword != "") && len(in.BackupPassword) < 8 {
 		return cur, validate.Fail("backupPassword", "at least 8 characters: Telegram copies are encrypted with it")
 	}
 	var evs []string
@@ -99,9 +129,10 @@ func (n *Notifier) Save(ctx context.Context, adminID int64, in TelegramSettings)
 		}
 	}
 	in.Events = evs
-	in.LastBackup, in.LastError = cur.LastBackup, cur.LastError
-	if in.ChatID == 0 {
-		in.ChatID, in.ChatName = cur.ChatID, cur.ChatName
+	if sameBackupTarget(in, cur) {
+		in.LastBackup, in.LastError = cur.LastBackup, cur.LastError
+	} else {
+		in.LastBackup, in.LastError = time.Time{}, ""
 	}
 	if err := n.store.SetSetting(ctx, telegramKey, in); err != nil {
 		return cur, err
@@ -136,8 +167,30 @@ func (n *Notifier) Test(ctx context.Context) error {
 	return n.send(ctx, s, "✅ Уведомления работают.")
 }
 
-func (n *Notifier) onEvent(e store.Event) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+func (n *Notifier) enqueue(e store.Event) {
+	select {
+	case n.pending <- e:
+	default:
+		n.skipped.Add(1)
+	}
+}
+
+func (n *Notifier) runEvents(ctx context.Context) {
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return
+		case e := <-n.pending:
+			if count := n.skipped.Swap(0); count > 0 {
+				n.log.Warn("telegram notification queue full", "skipped", count)
+			}
+			n.onEvent(ctx, e)
+		}
+	}
+}
+
+func (n *Notifier) onEvent(parent context.Context, e store.Event) {
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 	s := n.Get(ctx)
 	// Парные события включаются тем же переключателем, что и основное.
@@ -162,7 +215,7 @@ func (n *Notifier) onEvent(e store.Event) {
 	}
 	text := "<b>" + esc(n.host) + "</b>\n" + esc(eventText(e, name))
 	var err error
-	if kb := eventButtons(e); kb != nil && s.Control {
+	if kb := eventButtons(e); kb != nil && s.Control && s.ChatID > 0 {
 		_, err = telegram.New(s.Token).SendMenu(ctx, s.ChatID, text, kb)
 	} else {
 		err = telegram.New(s.Token).Send(ctx, s.ChatID, text)
@@ -256,37 +309,80 @@ func eventText(e store.Event, name string) string {
 
 // BackupNow sends an encrypted backup to the chat.
 func (n *Notifier) BackupNow(ctx context.Context) error {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	s := n.Get(ctx)
+	return n.backupNow(ctx, false)
+}
+
+func sameBackupTarget(a, b TelegramSettings) bool {
+	return a.Token == b.Token && a.ChatID == b.ChatID && a.BackupPassword == b.BackupPassword
+}
+
+func (n *Notifier) backupNow(ctx context.Context, scheduled bool) error {
+	if !n.backupMu.TryLock() {
+		return store.ErrConflict
+	}
+	defer n.backupMu.Unlock()
+	s, err := n.Load(ctx)
+	if err != nil {
+		return err
+	}
+	if scheduled && (!s.DailyBackup || time.Since(s.LastBackup) < 23*time.Hour) {
+		return nil
+	}
 	if !n.ready(s) {
 		return validate.Fail("chatId", "save the token and find the chat first")
 	}
 	if len(s.BackupPassword) < 8 {
 		return validate.Fail("backupPassword", "set a backup password first")
 	}
+	err = n.deliverBackup(ctx, s, scheduled)
+	statusCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	n.mu.Lock()
+	cur, readErr := n.Load(statusCtx)
+	if readErr == nil && sameBackupTarget(cur, s) {
+		cur.LastError = ""
+		if err != nil {
+			cur.LastError = err.Error()
+		} else {
+			cur.LastBackup = time.Now().UTC()
+		}
+		readErr = n.store.SetSetting(statusCtx, telegramKey, cur)
+	}
+	n.mu.Unlock()
+	if err != nil {
+		n.events.Add(statusCtx, "backup.failed", "warn", 0, "Telegram backup failed", nil)
+	} else {
+		n.events.Add(statusCtx, "backup.sent", "info", 0, "Telegram backup sent", nil)
+	}
+	return errors.Join(err, readErr)
+}
+
+func (n *Notifier) deliverBackup(ctx context.Context, s TelegramSettings, scheduled bool) error {
 	var buf bytes.Buffer
 	if err := backup.Write(ctx, n.store, n.dataDir, &buf); err != nil {
 		return err
 	}
 	enc, err := backup.Encrypt(buf.Bytes(), s.BackupPassword)
 	if err == nil {
+		cur, loadErr := n.Load(ctx)
+		if loadErr != nil {
+			return loadErr
+		}
+		if !sameBackupTarget(cur, s) || (scheduled && !cur.DailyBackup) {
+			return store.ErrConflict
+		}
 		name := strings.TrimSuffix(backup.Name(time.Now()), ".tar.gz") + ".mpbk"
 		caption := "🗄 Резервная копия (зашифрована паролем копий). Восстановление: panel restore -data-dir /var/lib/panel " + name
 		err = telegram.New(s.Token).SendFile(ctx, s.ChatID, name, enc, caption)
 	}
-	s.LastError = ""
-	if err != nil {
-		s.LastError = err.Error()
-	} else {
-		s.LastBackup = time.Now().UTC()
-	}
-	n.store.SetSetting(ctx, telegramKey, s)
 	return err
 }
 
 // Run sends the daily backup when it is due (checked hourly).
 func (n *Notifier) Run(ctx context.Context) {
+	var workers sync.WaitGroup
+	workers.Go(func() { n.runEvents(ctx) })
+	defer workers.Wait()
 	t := time.NewTimer(10 * time.Minute)
 	defer t.Stop()
 	for {
@@ -296,11 +392,7 @@ func (n *Notifier) Run(ctx context.Context) {
 		case <-t.C:
 		}
 		t.Reset(time.Hour)
-		s := n.Get(ctx)
-		if !s.DailyBackup || !n.ready(s) || time.Since(s.LastBackup) < 23*time.Hour {
-			continue
-		}
-		if err := n.BackupNow(ctx); err != nil {
+		if err := n.backupNow(ctx, true); err != nil {
 			n.log.Warn("telegram backup", "err", err)
 		}
 	}

@@ -50,19 +50,21 @@ type Adapter struct {
 	dir string
 	log *slog.Logger
 
-	mu        sync.Mutex
-	instances map[string]*instance
-	version   string
-	authURL   string // set once the auth server listens
+	mu         sync.Mutex
+	instances  map[string]*instance
+	version    string
+	authURL    string // set once the auth server listens
+	authServer *http.Server
 
 	usersMu sync.RWMutex
 	users   map[string]string
 }
 
 type instance struct {
-	runner    *core.Runner
-	statsAddr string
-	secret    string
+	runner      *core.Runner
+	statsAddr   string
+	secret      string
+	pendingKick map[string]bool
 }
 
 func New(bin, dir string, log *slog.Logger) *Adapter {
@@ -76,16 +78,19 @@ func (a *Adapter) Apply(ctx context.Context, cfg []byte) error {
 	defer a.mu.Unlock()
 
 	if cfg == nil {
-		for tag, in := range a.instances {
-			in.runner.Stop()
-			delete(a.instances, tag)
-		}
-		a.setUsers(nil)
+		a.stopLocked()
 		return nil
 	}
 	var st State
 	if err := json.Unmarshal(cfg, &st); err != nil {
 		return fmt.Errorf("bad hysteria state: %w", err)
+	}
+	wanted := map[string]bool{}
+	for _, want := range st.Instances {
+		if !tagRe.MatchString(want.Tag) || wanted[want.Tag] || want.Server == nil {
+			return fmt.Errorf("invalid or duplicate hysteria instance %q", want.Tag)
+		}
+		wanted[want.Tag] = true
 	}
 	if err := a.startAuthLocked(); err != nil {
 		return err
@@ -93,26 +98,25 @@ func (a *Adapter) Apply(ctx context.Context, cfg []byte) error {
 	removed := a.setUsers(st.Users)
 
 	var errs []error
-	wanted := map[string]bool{}
-	for _, want := range st.Instances {
-		wanted[want.Tag] = true
-		if err := a.applyInstance(ctx, want); err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", want.Tag, err))
-		}
-	}
 	for tag, in := range a.instances {
 		if !wanted[tag] {
 			in.runner.Stop()
 			delete(a.instances, tag)
 		}
 	}
-	if len(removed) > 0 {
-		for _, in := range a.instances {
-			if in.runner.Running() {
-				if err := in.kick(ctx, removed); err != nil {
-					a.log.Warn("kick removed users", "err", err)
-				}
-			}
+	// A replacement inbound may reuse the removed instance's UDP port.
+	for _, want := range st.Instances {
+		if err := a.applyInstance(ctx, want); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", want.Tag, err))
+		}
+	}
+	for tag, in := range a.instances {
+		if !in.runner.Running() {
+			in.pendingKick = nil
+			continue
+		}
+		if err := in.revoke(ctx, removed); err != nil {
+			errs = append(errs, fmt.Errorf("%s: revoke sessions: %w", tag, err))
 		}
 	}
 	return errors.Join(errs...)
@@ -182,8 +186,19 @@ func (a *Adapter) applyInstance(ctx context.Context, want Instance) error {
 func (a *Adapter) Stop() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	for _, in := range a.instances {
+	a.stopLocked()
+}
+
+func (a *Adapter) stopLocked() {
+	for tag, in := range a.instances {
 		in.runner.Stop()
+		delete(a.instances, tag)
+	}
+	a.setUsers(nil)
+	if a.authServer != nil {
+		a.authServer.Close()
+		a.authServer = nil
+		a.authURL = ""
 	}
 }
 
@@ -305,18 +320,14 @@ func parseVersion(out string) string {
 	return ""
 }
 
-// setUsers swaps the auth table and returns the emails that lost access.
+// setUsers revokes sessions on both removal and credential rotation.
 func (a *Adapter) setUsers(users map[string]string) []string {
 	a.usersMu.Lock()
 	defer a.usersMu.Unlock()
-	still := map[string]bool{}
-	for _, e := range users {
-		still[e] = true
-	}
 	var removed []string
 	seen := map[string]bool{}
-	for _, e := range a.users {
-		if !still[e] && !seen[e] {
+	for password, e := range a.users {
+		if users[password] != e && !seen[e] {
 			removed = append(removed, e)
 			seen[e] = true
 		}
@@ -339,7 +350,8 @@ func (a *Adapter) startAuthLocked() error {
 	path := "/auth/" + randomHex(16)
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+path, a.handleAuth)
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, IdleTimeout: time.Minute}
+	a.authServer = srv
 	go srv.Serve(ln)
 	a.authURL = "http://" + ln.Addr().String() + path
 	return nil
@@ -356,6 +368,7 @@ func (a *Adapter) handleAuth(w http.ResponseWriter, r *http.Request) {
 	}
 	a.usersMu.RLock()
 	email, ok := a.users[req.Auth]
+	ok = ok && req.Auth != "" && email != ""
 	a.usersMu.RUnlock()
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"ok": ok, "id": email})
@@ -383,6 +396,28 @@ func (in *instance) traffic(ctx context.Context) (map[string]userStats, error) {
 	return stats, json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&stats)
 }
 
+func (in *instance) revoke(ctx context.Context, removed []string) error {
+	if len(removed) > 0 && in.pendingKick == nil {
+		in.pendingKick = map[string]bool{}
+	}
+	for _, e := range removed {
+		in.pendingKick[e] = true
+	}
+	if len(in.pendingKick) == 0 {
+		return nil
+	}
+	var emails []string
+	for e := range in.pendingKick {
+		emails = append(emails, e)
+	}
+	sort.Strings(emails)
+	if err := in.kick(ctx, emails); err != nil {
+		return err
+	}
+	in.pendingKick = nil
+	return nil
+}
+
 func (in *instance) kick(ctx context.Context, emails []string) error {
 	body, _ := json.Marshal(emails)
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+in.statsAddr+"/kick", bytes.NewReader(body))
@@ -393,7 +428,7 @@ func (in *instance) kick(ctx context.Context, emails []string) error {
 		return err
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode/100 != 2 {
 		return fmt.Errorf("kick: HTTP %d", resp.StatusCode)
 	}
 	return nil

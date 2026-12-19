@@ -7,12 +7,14 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -44,7 +46,6 @@ type nodeState struct {
 	files   map[string]string // путь относительно dataDir → sha256
 	ready   bool              // желаемое состояние уже собрано
 
-	traffic      []agent.TrafficDelta
 	rates        map[string]UserRate
 	rateSampleAt time.Time
 	online       map[string]agent.OnlineEntry
@@ -54,7 +55,6 @@ type nodeState struct {
 	applied      string
 	applyErr     string
 	seen         time.Time
-	commands     []string
 	down         bool // уже сообщили, что узел пропал
 
 	wake chan struct{} // будит ждущий sync
@@ -68,9 +68,10 @@ type Nodes struct {
 	now     func() time.Time
 	changed func() // попросить синхронизацию собрать конфиги
 
-	mu     sync.Mutex
-	states map[int64]*nodeState
-	sums   map[string]fileSum // кэш sha256 файлов по пути
+	registration sync.RWMutex // serializes token changes with report ingestion, never with long polling
+	mu           sync.Mutex
+	states       map[int64]*nodeState
+	sums         map[string]fileSum // кэш sha256 файлов по пути
 }
 
 type fileSum struct {
@@ -144,20 +145,50 @@ func (n *Nodes) Update(ctx context.Context, id int64, name, host string) (store.
 
 // NewToken выдаёт узлу новый токен (старый перестаёт работать).
 func (n *Nodes) NewToken(ctx context.Context, id int64) (string, error) {
-	if _, err := n.store.GetNode(ctx, id); err != nil {
+	n.registration.Lock()
+	defer n.registration.Unlock()
+	token, hash := newToken()
+	if err := n.store.SetNodeToken(ctx, id, hash); err != nil {
 		return "", err
 	}
-	token, hash := newToken()
-	return token, n.store.SetNodeToken(ctx, id, hash)
+	n.forgetNode(id)
+	return token, nil
 }
 
-func (n *Nodes) Delete(ctx context.Context, id int64) error {
+func (n *Nodes) forgetNode(id int64) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if s := n.states[id]; s != nil {
+		select {
+		case s.wake <- struct{}{}:
+		default:
+		}
+	}
+	delete(n.states, id)
+}
+
+var ErrNodeInUse = errors.New("node is used by a cascade")
+
+func (n *Nodes) Delete(ctx context.Context, id int64, rt *Routing) error {
+	if rt != nil {
+		rt.mu.Lock()
+		defer rt.mu.Unlock()
+		settings, err := rt.Get(ctx)
+		if err != nil {
+			return err
+		}
+		for _, exit := range settings.Outbounds {
+			if exit.Server == strconv.FormatInt(id, 10) {
+				return ErrNodeInUse
+			}
+		}
+	}
+	n.registration.Lock()
+	defer n.registration.Unlock()
 	if err := n.store.DeleteNode(ctx, id); err != nil {
 		return err
 	}
-	n.mu.Lock()
-	delete(n.states, id)
-	n.mu.Unlock()
+	n.forgetNode(id)
 	n.changed()
 	return nil
 }
@@ -172,7 +203,7 @@ func (n *Nodes) Authenticate(ctx context.Context, token string) (store.Node, err
 
 // SetDesired задаёт состояние узла: конфиги ядер и файлы (абсолютные пути
 // внутри dataDir), которые ему нужны.
-func (n *Nodes) SetDesired(id int64, configs map[string][]byte, files []string, limits []nethelper.SpeedLimit) {
+func (n *Nodes) SetDesired(id int64, api string, configs map[string][]byte, files []string, limits []nethelper.SpeedLimit) {
 	sums := map[string]string{}
 	for _, abs := range files {
 		rel, err := filepath.Rel(n.dataDir, abs)
@@ -196,8 +227,12 @@ func (n *Nodes) SetDesired(id int64, configs map[string][]byte, files []string, 
 	h.Write(encodedLimits)
 	hash := hex.EncodeToString(h.Sum(nil))[:16]
 	n.mu.Lock()
-	s := n.state(id)
-	changed := s.hash != hash
+	s := n.states[id]
+	if s == nil || s.xrayAPI != api {
+		n.mu.Unlock()
+		return // node disappeared or changed API during compilation
+	}
+	changed := !s.ready || s.hash != hash
 	s.hash, s.configs, s.limits, s.files, s.ready = hash, configs, limits, sums, true
 	n.mu.Unlock()
 	if changed {
@@ -261,26 +296,43 @@ func (n *Nodes) XrayAPI(id int64) string {
 
 // Sync обрабатывает приход агента: забирает отчёт и отдаёт желаемое
 // состояние. Если отдавать нечего, ждёт изменений до MaxWait.
-func (n *Nodes) Sync(ctx context.Context, node store.Node, req nodeproto.SyncRequest) nodeproto.SyncResponse {
+func (n *Nodes) Sync(ctx context.Context, token string, req nodeproto.SyncRequest) (nodeproto.SyncResponse, error) {
+	n.registration.RLock()
+	node, err := n.Authenticate(ctx, token)
+	if err != nil {
+		n.registration.RUnlock()
+		return nodeproto.SyncResponse{}, err
+	}
+	now := n.now()
+	accepted := true
+	if len(req.Traffic) > 0 {
+		var err error
+		accepted, err = n.store.RecordNodeTraffic(ctx, node.ID, req.TrafficID, trafficAmounts(req.Traffic), now, TrafficSettingsOf(ctx, n.store).Detailed)
+		if err != nil {
+			n.registration.RUnlock()
+			return nodeproto.SyncResponse{}, err
+		}
+	}
 	n.mu.Lock()
 	s := n.state(node.ID)
-	now := n.now()
-	seconds := now.Sub(s.rateSampleAt).Seconds()
-	if !s.rateSampleAt.IsZero() && seconds > 0 && seconds < 5*60 {
-		s.rates = calculateNodeRates(req.Traffic, seconds)
+	if accepted {
+		s.sampleRates(req.Traffic, now)
 	}
-	s.rateSampleAt = now
-	s.traffic = append(s.traffic, req.Traffic...)
 	if req.Online != nil {
 		s.online = req.Online
 	}
 	s.health, s.version, s.applied, s.applyErr = req.Health, req.AgentVersion, req.Applied, req.ApplyError
 	newAPI := req.XrayAPI != s.xrayAPI
+	if newAPI {
+		s.ready = false
+		s.hash, s.configs, s.files, s.limits = "", nil, nil, nil
+	}
 	s.xrayAPI = req.XrayAPI
 	wasDown := s.down
 	s.seen, s.down = now, false
 	n.mu.Unlock()
 	n.store.TouchNode(ctx, node.ID, now)
+	n.registration.RUnlock()
 	if wasDown {
 		n.events.Add(ctx, EventNodeUp, "info", 0, "", map[string]any{"node": node.Name})
 	}
@@ -288,13 +340,32 @@ func (n *Nodes) Sync(ctx context.Context, node store.Node, req nodeproto.SyncReq
 		n.changed()
 	}
 
+	if req.CommandAck != "" {
+		if err := n.store.AckNodeCommand(ctx, node.ID, req.CommandAck); err != nil {
+			return nodeproto.SyncResponse{}, err
+		}
+	}
 	wait := time.NewTimer(nodeproto.MaxWait * time.Second)
 	defer wait.Stop()
 	for {
+		cmd, receipt, err := n.store.NextNodeCommand(ctx, node.ID)
+		if err != nil {
+			return nodeproto.SyncResponse{}, err
+		}
 		n.mu.Lock()
+		if n.states[node.ID] != s {
+			n.mu.Unlock()
+			return nodeproto.SyncResponse{}, store.ErrNotFound
+		}
+		if s.xrayAPI != req.XrayAPI {
+			n.mu.Unlock()
+			return nodeproto.SyncResponse{}, nil
+		}
 		ready := s.ready
-		resp := nodeproto.SyncResponse{Hash: s.hash, Files: maps.Clone(s.files), Commands: s.commands}
-		if ready && s.hash != req.Applied {
+		resp := nodeproto.SyncResponse{Hash: s.hash, Files: maps.Clone(s.files)}
+		// Older agents can report the desired hash even on failure. Retry
+		// at the normal long-poll interval to avoid a tight error loop.
+		if ready && (s.hash != req.Applied || req.ApplyError != "") {
 			resp.Configs = s.configs
 			resp.Limits = slices.Clone(s.limits)
 		}
@@ -304,45 +375,63 @@ func (n *Nodes) Sync(ctx context.Context, node store.Node, req nodeproto.SyncReq
 				filesMissing = true
 			}
 		}
-		send := req.Fresh || len(s.commands) > 0 || (ready && (s.hash != req.Applied || filesMissing))
-		if send {
-			s.commands = nil
-		}
+		send := req.Fresh || cmd != "" || (ready && (s.hash != req.Applied || filesMissing))
 		n.mu.Unlock()
+		if cmd != "" {
+			resp.Commands = []string{cmd}
+			if req.CommandReceipts {
+				resp.CommandID = receipt
+			} else if err := n.store.AckNodeCommand(ctx, node.ID, receipt); err != nil {
+				return nodeproto.SyncResponse{}, err
+			}
+		}
 		if send {
-			return resp
+			return resp, nil
 		}
 		select {
 		case <-ctx.Done():
-			return resp
+			return resp, nil
 		case <-wait.C:
-			return resp
+			return resp, nil
 		case <-s.wake:
 		}
 	}
 }
 
 // Command ставит команду в очередь узла и будит его sync.
-func (n *Nodes) Command(id int64, cmd string) {
+func (n *Nodes) Command(ctx context.Context, id int64, cmd string) error {
+	if err := n.store.QueueNodeCommand(ctx, id, cmd); err != nil {
+		return err
+	}
 	n.mu.Lock()
 	s := n.state(id)
-	if !slices.Contains(s.commands, cmd) {
-		s.commands = append(s.commands, cmd)
-	}
 	n.mu.Unlock()
 	select {
 	case s.wake <- struct{}{}:
 	default:
 	}
+	return nil
+}
+
+func (s *nodeState) sampleRates(deltas []agent.TrafficDelta, now time.Time) {
+	seconds := now.Sub(s.rateSampleAt).Seconds()
+	s.rates = nil
+	if !s.rateSampleAt.IsZero() && seconds > 0 && seconds < 5*60 {
+		s.rates = calculateNodeRates(deltas, seconds)
+	}
+	s.rateSampleAt = now
 }
 
 func calculateNodeRates(deltas []agent.TrafficDelta, seconds float64) map[string]UserRate {
 	rates := map[string]UserRate{}
 	for _, d := range deltas {
 		rate := rates[d.Email]
-		rate.UpBps += int64(float64(d.Up) / seconds)
-		rate.DownBps += int64(float64(d.Down) / seconds)
+		rate.UpBps += d.Up
+		rate.DownBps += d.Down
 		rates[d.Email] = rate
+	}
+	for email, total := range rates {
+		rates[email] = UserRate{UpBps: int64(float64(total.UpBps) / seconds), DownBps: int64(float64(total.DownBps) / seconds)}
 	}
 	return rates
 }
@@ -369,18 +458,6 @@ func (n *Nodes) Rates() map[int64]UserRate {
 		}
 	}
 	return out
-}
-
-// TakeTraffic забирает накопленный трафик всех узлов.
-func (n *Nodes) TakeTraffic() []agent.TrafficDelta {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	var all []agent.TrafficDelta
-	for _, s := range n.states {
-		all = append(all, s.traffic...)
-		s.traffic = nil
-	}
-	return all
 }
 
 // Online — кто подключён к узлам, которые сейчас на связи.
@@ -432,8 +509,11 @@ func (n *Nodes) List(ctx context.Context) ([]NodeStatus, error) {
 			ns.Online = n.now().Sub(s.seen) <= nodeOffline
 			ns.AgentVersion = s.version
 			h := s.health
+			if h.Cores == nil {
+				h.Cores = []agent.CoreHealth{}
+			}
 			ns.Health = &h
-			ns.InSync = s.ready && s.applied == s.hash
+			ns.InSync = ns.Online && s.ready && s.applied == s.hash && s.applyErr == ""
 			ns.ApplyError = s.applyErr
 			ns.Users = len(s.online)
 		}

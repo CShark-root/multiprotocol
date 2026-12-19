@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 )
 
 type linkDTO struct {
+	WireGuard string   `json:"wireguard,omitempty"`
 	InboundID int64    `json:"inboundId"`
 	Remark    string   `json:"remark"`
 	Protocol  string   `json:"protocol"`
@@ -39,16 +41,29 @@ func (s *server) userLinks(w http.ResponseWriter, r *http.Request) {
 		s.handleError(w, r, err)
 		return
 	}
-	inbounds = s.Store.WithNodeHosts(r.Context(), inbounds)
+	inbounds, err = s.Store.WithNodeHosts(r.Context(), inbounds)
+	if err != nil {
+		s.handleError(w, r, err)
+		return
+	}
 	links := []linkDTO{}
 	for _, ib := range inbounds {
 		if ib.Protocol == "hysteria2" && u.QuotaExceeded() && u.QuotaAction == "throttle" {
 			continue
 		}
 		if ib.Enabled {
+			var profile string
+			if ib.Protocol == "wireguard" {
+				profile, err = subscription.WireGuardConfig(ib, u, s.PublicHost)
+				if err != nil {
+					s.handleError(w, r, err)
+					return
+				}
+			}
 			links = append(links, linkDTO{
+				WireGuard: profile,
 				InboundID: ib.ID, Remark: ib.Remark, Protocol: ib.Protocol, Transport: ib.Transport,
-				Apps: service.ClientApps(ib.Protocol), URL: subscription.Link(ib, u, s.PublicHost), InSub: u.InSubscription(ib.ID),
+				Apps: service.ClientApps(ib.Protocol, ib.Transport), URL: subscription.Link(ib, u, s.PublicHost), InSub: u.InSubscription(ib.ID),
 			})
 		}
 	}
@@ -115,8 +130,10 @@ func wantsSingBox(r *http.Request) bool {
 func NewSubscription(d SubscriptionDeps) http.Handler {
 	prefix := "/" + d.SubPath + "/"
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		token := strings.TrimPrefix(r.URL.Path, prefix)
-		if r.Method != http.MethodGet || !subTokenRe.MatchString(token) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		token, matched := strings.CutPrefix(r.URL.Path, prefix)
+		if !matched || r.Method != http.MethodGet || !subTokenRe.MatchString(token) {
 			stealth.Decoy(w, d.Decoy)
 			return
 		}
@@ -126,12 +143,21 @@ func NewSubscription(d SubscriptionDeps) http.Handler {
 			stealth.Decoy(w, d.Decoy)
 			return
 		}
+		status := service.StatusOf(u, time.Now())
+		if status != service.StatusActive && status != service.StatusThrottled {
+			stealth.Decoy(w, d.Decoy)
+			return
+		}
 		all, err := d.Store.ListInbounds(r.Context())
 		if err != nil {
 			http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		all = d.Store.WithNodeHosts(r.Context(), all)
+		all, err = d.Store.WithNodeHosts(r.Context(), all)
+		if err != nil {
+			http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		inbounds := all[:0]
 		for _, ib := range all {
 			if ib.Protocol == "hysteria2" && u.QuotaExceeded() && u.QuotaAction == "throttle" {
@@ -142,38 +168,70 @@ func NewSubscription(d SubscriptionDeps) http.Handler {
 			}
 		}
 		h := w.Header()
-		h.Set("Cache-Control", "no-store")
-		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("X-Content-Type-Options", "nosniff")
+		var body []byte
+		contentType := "text/plain; charset=utf-8"
+		mihomo := wantsMihomo(r)
+		format := r.URL.Query().Get("format")
+		if format == "masque" || format == "wireguard" {
+			id, parseErr := strconv.ParseInt(r.URL.Query().Get("id"), 10, 64)
+			if parseErr == nil {
+				for _, ib := range inbounds {
+					if ib.ID == id {
+						if format == "wireguard" {
+							var profile string
+							profile, err = subscription.WireGuardConfig(ib, u, d.PublicHost)
+							body = []byte(profile)
+						} else {
+							body, err = subscription.MasqueConfig(ib, u, d.PublicHost)
+						}
+						break
+					}
+				}
+			}
+			if err != nil || len(body) == 0 {
+				stealth.Decoy(w, d.Decoy)
+				return
+			}
+			if format == "wireguard" {
+				h.Set("Content-Disposition", "attachment; filename=wg"+strconv.FormatInt(id, 10)+".conf")
+				contentType = "application/octet-stream"
+			} else {
+				contentType = "application/json; charset=utf-8"
+			}
+		} else if mihomo || wantsSingBox(r) {
+			rs := routing.Defaults()
+			if _, err := d.Store.GetSetting(r.Context(), "routing", &rs); err != nil {
+				http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			if mihomo {
+				body, err = subscription.MihomoConfig(inbounds, u, d.PublicHost, rs.Client)
+				contentType = "text/yaml; charset=utf-8"
+			} else {
+				body, err = subscription.SingBoxConfig(inbounds, u, d.PublicHost, rs.Client)
+				contentType = "application/json; charset=utf-8"
+			}
+			if err == subscription.ErrNoCompatibleInbound {
+				http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+				return
+			}
+			if err != nil {
+				http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+				return
+			}
+		} else {
+			body = []byte(subscription.Body(subscription.Links(inbounds, u, d.PublicHost)))
+		}
 		ss := subscription.DefaultSettings()
-		d.Store.GetSetting(r.Context(), subscription.SettingsKey, &ss)
+		if _, err := d.Store.GetSetting(r.Context(), subscription.SettingsKey, &ss); err != nil {
+			http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		ss.Headers(h, u)
-		d.Store.LogSubFetch(r.Context(), u.ID, r.UserAgent(), clientIP(r), time.Now())
-		if wantsMihomo(r) {
-			rs := routing.Defaults()
-			d.Store.GetSetting(r.Context(), "routing", &rs)
-			body, err := subscription.MihomoConfig(inbounds, u, d.PublicHost, rs.Client)
-			if err != nil {
-				http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
-				return
-			}
-			h.Set("Content-Type", "text/yaml; charset=utf-8")
-			w.Write(body)
-			return
+		h.Set("Content-Type", contentType)
+		if _, err := w.Write(body); err == nil {
+			d.Store.LogSubFetch(r.Context(), u.ID, r.UserAgent(), clientIP(r), time.Now())
 		}
-		if wantsSingBox(r) {
-			rs := routing.Defaults()
-			d.Store.GetSetting(r.Context(), "routing", &rs)
-			body, err := subscription.SingBoxConfig(inbounds, u, d.PublicHost, rs.Client)
-			if err != nil {
-				http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
-				return
-			}
-			h.Set("Content-Type", "application/json; charset=utf-8")
-			w.Write(body)
-			return
-		}
-		h.Set("Content-Type", "text/plain; charset=utf-8")
-		w.Write([]byte(subscription.Body(subscription.Links(inbounds, u, d.PublicHost))))
 	})
 }

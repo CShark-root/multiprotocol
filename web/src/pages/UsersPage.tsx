@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useMemo, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Ban, CalendarPlus, ChevronLeft, ChevronRight, CircleCheck, Clock, Gauge, Pencil, Plus, Power, QrCode, RotateCcw, Search, Trash2, UserPlus } from 'lucide-react'
@@ -6,7 +6,7 @@ import { ApiError, api, type OnlineEntry, type QuotaAction, type ResetPeriod, ty
 import { GiB, cn, formatBitrate, formatBytes, formatDate, fromDateInput, toDateInput } from '@/lib/utils'
 import { Badge, Button, Card, Dialog, EmptyState, Field, Input, PageHeader, RowMenu, Select, Switch, UsageRing } from '@/components/ui'
 import { useNavigate, useSearch } from '@tanstack/react-router'
-import { ShareRow } from '@/components/share'
+import { ShareRow, WireGuardRow } from '@/components/share'
 import { TrafficChart } from '@/components/TrafficChart'
 import { MinuteTrafficChart } from '@/components/MinuteTrafficChart'
 import { useKindLabel } from './InboundsPage'
@@ -21,19 +21,14 @@ const statusTone: Record<UserStatus, 'success' | 'muted' | 'warning' | 'danger'>
 
 const resetPeriods: ResetPeriod[] = ['none', 'day', 'week', 'month']
 
-function toInput(u: User): UserInput {
-  return { name: u.name, note: u.note, enabled: u.enabled, trafficLimit: u.trafficLimit, speedLimitMbps: u.speedLimitMbps, quotaAction: u.quotaAction, throttledSpeedMbps: u.throttledSpeedMbps, resetPeriod: u.resetPeriod, expireAt: u.expireAt, amneziaKey: u.amneziaKey, subHidden: u.subHidden }
-}
-
 export function UsersPage() {
   const { t, i18n } = useTranslation()
   const qc = useQueryClient()
   const users = useQuery({ queryKey: ['users'], queryFn: api.users.list })
   const online = useQuery({ queryKey: ['online'], queryFn: api.online, refetchInterval: 5_000 })
   const onlineBy = useMemo(() => new Map((online.data ?? []).map((o) => [o.userId, o])), [online.data])
-  const [details, setDetails] = useState<User | null>(null)
   const [query, setQuery] = useState('')
-  const [page, setPage] = useState(0)
+  const [requestedPage, setPage] = useState(0)
   const search = useSearch({ strict: false }) as { user?: number }
   const navigate = useNavigate()
   const [editing, setEditing] = useState<User | 'new' | null>(null)
@@ -42,7 +37,7 @@ export function UsersPage() {
 
   const invalidate = () => qc.invalidateQueries({ queryKey: ['users'] })
   const toggle = useMutation({
-    mutationFn: (u: User) => api.users.update(u.id, { ...toInput(u), enabled: !u.enabled }),
+    mutationFn: (u: User) => api.users.setEnabled(u.id, !u.enabled),
     onSuccess: invalidate,
   })
   const remove = useMutation({
@@ -61,12 +56,11 @@ export function UsersPage() {
 
   const pageSize = 20
   const pages = Math.max(1, Math.ceil(filtered.length / pageSize))
+  const page = Math.min(requestedPage, pages - 1)
   const shown = filtered.slice(page * pageSize, (page + 1) * pageSize)
   // Быстрый поиск открывает карточку пользователя через ?user=ID.
-  useEffect(() => {
-    const u = search.user ? users.data?.find((x) => x.id === search.user) : undefined
-    if (u) setDetails(u)
-  }, [search.user, users.data])
+  const details = search.user ? users.data?.find((u) => u.id === search.user) : undefined
+  const closeDetails = () => navigate({ to: '/users', search: {}, replace: true })
 
   const lng = i18n.language
   const addButton = (
@@ -80,6 +74,7 @@ export function UsersPage() {
     <>
       <PageHeader title={t('users.title')} subtitle={t('users.subtitle')} actions={users.data?.length ? addButton : undefined} />
 
+      {toggle.isError && <p role="alert" className="text-sm text-destructive">{t('common.error')}</p>}
       <Card className="p-0">
         {users.isPending ? (
           <p className="p-6 text-sm text-muted-foreground">{t('common.loading')}</p>
@@ -122,7 +117,7 @@ export function UsersPage() {
                       return (
                         <tr key={u.id} className="border-t transition hover:bg-muted/50">
                           <td className="px-5 py-3">
-                            <button type="button" className="flex items-center gap-2 text-left font-medium underline-offset-4 hover:underline" onClick={() => setDetails(u)}>
+                            <button type="button" className="flex items-center gap-2 text-left font-medium underline-offset-4 hover:underline" onClick={() => navigate({ to: '/users', search: { user: u.id }, replace: true })}>
                               <OnlineDot entry={onlineBy.get(u.id)} />
                               {u.name}
                             </button>
@@ -168,9 +163,10 @@ export function UsersPage() {
                                   {
                                     label: u.enabled ? t('users.disable') : t('users.enable'),
                                     icon: <Power className="h-4 w-4" />,
+                                    disabled: toggle.isPending,
                                     onClick: () => toggle.mutate(u),
                                   },
-                                  { label: t('common.delete'), icon: <Trash2 className="h-4 w-4" />, danger: true, onClick: () => setDeleting(u) },
+                                  { label: t('common.delete'), icon: <Trash2 className="h-4 w-4" />, danger: true, onClick: () => { remove.reset(); setDeleting(u) } },
                                 ]}
                               />
                             </div>
@@ -204,30 +200,29 @@ export function UsersPage() {
 
       {editing && <UserDialog user={editing === 'new' ? null : editing} onClose={() => setEditing(null)} onSaved={invalidate} />}
       {connecting && <ConnectDialog user={connecting} onClose={() => setConnecting(null)} />}
-      {details && (
+      {details && !editing && (
         <UserDetails
-          user={users.data?.find((u) => u.id === details.id) ?? details}
+          key={details.id}
+          user={details}
           online={onlineBy.get(details.id)}
-          onClose={() => {
-            setDetails(null)
-            // Убираем ?user=…, чтобы карточка не открылась снова после обновления страницы.
-            if (search.user) navigate({ to: '/users', search: {}, replace: true })
-          }}
+          onClose={closeDetails}
           onEdit={() => {
-            setEditing(users.data?.find((u) => u.id === details.id) ?? details)
-            setDetails(null)
+            setEditing(details)
+            closeDetails()
           }}
         />
       )}
 
       <Dialog
         open={deleting !== null}
+        busy={remove.isPending}
         onClose={() => setDeleting(null)}
         title={t('users.deleteTitle', { name: deleting?.name ?? '' })}
         description={t('users.deleteText')}
       >
+        {remove.isError && <p role="alert" className="mb-3 text-sm text-destructive">{t('common.error')}</p>}
         <div className="flex justify-end gap-2">
-          <Button variant="secondary" onClick={() => setDeleting(null)}>
+          <Button variant="secondary" disabled={remove.isPending} onClick={() => setDeleting(null)}>
             {t('common.cancel')}
           </Button>
           <Button variant="danger" disabled={remove.isPending} onClick={() => deleting && remove.mutate(deleting)}>
@@ -248,17 +243,23 @@ function ConnectDialog({ user, onClose }: { user: User; onClose: () => void }) {
       {links.isPending ? (
         <p className="text-sm text-muted-foreground">{t('common.loading')}</p>
       ) : links.isError ? (
-        <p className="text-sm text-destructive">{t('common.error')}</p>
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 text-sm text-destructive">
+          {t('common.error')}
+          <Button size="sm" variant="secondary" disabled={links.isFetching} onClick={() => links.refetch()}>{t('common.retry')}</Button>
+        </div>
       ) : (
         <div className="max-h-[70vh] space-y-4 overflow-y-auto pr-1">
           {user.status !== 'active' && user.status !== 'throttled' && (
             <p className="rounded-xl bg-warning-soft px-3.5 py-2.5 text-sm text-warning">{t('connect.disabledUser')}</p>
           )}
-          {(() => {
+          {links.data.links.map((l) => l.wireguard && (
+            <WireGuardRow key={l.inboundId} name={l.remark} id={l.inboundId} profile={l.wireguard} />
+          ))}
+          {links.data.links.some((l) => l.protocol !== 'wireguard') && (() => {
             // Which methods each subscription carries, named the way the admin named them.
-            const names = (family: 'xray' | 'singbox') =>
+            const names = (family: 'xray' | 'singbox' | 'mihomo') =>
               links.data.links
-                .filter((l) => l.inSub && l.apps.includes(family) && (family === 'singbox' || l.url))
+                .filter((l) => l.inSub && l.apps.includes(family) && (family !== 'xray' || l.url))
                 .map((l) => l.remark)
                 .join(', ') || '—'
             return (
@@ -272,20 +273,20 @@ function ConnectDialog({ user, onClose }: { user: User; onClose: () => void }) {
                   <div className="mt-2 space-y-2">
                     <ShareRow label={t('connect.subXray')} hint={t('connect.subXrayHint', { list: names('xray') })} text={links.data.xrayUrl} />
                     <ShareRow label={t('connect.subSingbox')} hint={t('connect.subSingboxHint', { list: names('singbox') })} text={links.data.singboxUrl} />
-                    <ShareRow label={t('connect.subClash')} hint={t('connect.subClashHint')} text={links.data.clashUrl} />
+                    <ShareRow label={t('connect.subClash')} hint={t('connect.subClashHint', { list: names('mihomo') })} text={links.data.clashUrl} />
                   </div>
                 </details>
               </div>
             )
           })()}
-          <details className="border-t pt-3">
+          {(links.data.links.length === 0 || links.data.links.some((l) => l.protocol !== 'wireguard')) && <details className="border-t pt-3">
             <summary className="cursor-pointer text-sm font-medium">{t('connect.links')}</summary>
             <p className="mb-2 mt-1 text-xs text-muted-foreground">{t('connect.linksHint')}</p>
             {links.data.links.length === 0 ? (
               <p className="text-sm text-muted-foreground">{t('connect.noLinks')}</p>
             ) : (
               <div className="space-y-2">
-                {links.data.links.map((l) => {
+                {links.data.links.filter((l) => l.protocol !== 'wireguard').map((l) => {
                   // The remark defaults to the kind; show the kind only when the
                   // admin named the inbound something else entirely.
                   const kind = kindLabel(l.protocol, l.transport)
@@ -294,6 +295,12 @@ function ConnectDialog({ user, onClose }: { user: User; onClose: () => void }) {
                   const works =
                     t('connect.worksIn', { apps: l.apps.map((a) => t(`inbounds.apps.${a}`)).join(', ') }) +
                     (l.inSub ? '' : ` · ${t('connect.notInSub')}`)
+                  if (l.inSub && (l.protocol === 'masque' || l.protocol === 'masque-h2')) {
+                    return <div key={l.inboundId} className="space-y-2">
+                      <ShareRow label={label} hint={works} text={l.url} />
+                      <ShareRow label="MASQUE · Xray JSON" hint={t('connect.masqueJson')} text={`${links.data.subscriptionUrl}?format=masque&id=${l.inboundId}`} />
+                    </div>
+                  }
                   return l.url ? (
                     <ShareRow key={l.inboundId} label={label} hint={works} text={l.url} />
                   ) : (
@@ -305,7 +312,7 @@ function ConnectDialog({ user, onClose }: { user: User; onClose: () => void }) {
                 })}
               </div>
             )}
-          </details>
+          </details>}
           {user.amneziaKey && (
             <div>
               <div className="text-sm font-medium">Amnezia</div>
@@ -315,7 +322,7 @@ function ConnectDialog({ user, onClose }: { user: User; onClose: () => void }) {
           )}
           <div className="flex justify-end">
             <Button variant="secondary" onClick={onClose}>
-              OK
+              {t('common.close')}
             </Button>
           </div>
         </div>
@@ -328,7 +335,12 @@ function UserDialog({ user, onClose, onSaved }: { user: User | null; onClose: ()
   const { t } = useTranslation()
   const [name, setName] = useState(user?.name ?? '')
   const [note, setNote] = useState(user?.note ?? '')
-  const [limitGb, setLimitGb] = useState(user ? String(+(user.trafficLimit / GiB).toFixed(2)) : '0')
+  const [limitGb, setLimitGb] = useState(() => {
+    const gb = (user?.trafficLimit ?? 0) / GiB
+    return gb > 0 && gb < 0.000001 ? gb.toFixed(12) : String(gb)
+  })
+  const quotaText = limitGb.trim().replace(',', '.')
+  const quotaGb = Number(quotaText)
   const [speedLimit, setSpeedLimit] = useState(String(user?.speedLimitMbps ?? 0))
   const [quotaAction, setQuotaAction] = useState<QuotaAction>(user?.quotaAction ?? 'block')
   const [throttledSpeed, setThrottledSpeed] = useState(String(user?.throttledSpeedMbps ?? 5))
@@ -357,118 +369,132 @@ function UserDialog({ user, onClose, onSaved }: { user: User | null; onClose: ()
   function submit(e: FormEvent) {
     e.preventDefault()
     setErrors({})
-    const gb = Math.max(0, Number(limitGb.replace(',', '.')) || 0)
-    save.mutate({ name, note, enabled, resetPeriod, trafficLimit: Math.round(gb * GiB), speedLimitMbps: Math.max(0, Math.round(Number(speedLimit) || 0)), quotaAction, throttledSpeedMbps: Math.max(0, Math.round(Number(throttledSpeed) || 0)), expireAt: fromDateInput(expire), amneziaKey, subHidden })
+    const trafficLimit = Math.round(quotaGb * GiB)
+    if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(quotaText) || !Number.isSafeInteger(trafficLimit) || (trafficLimit === 0 && /[1-9]/.test(quotaText))) {
+      setErrors({ trafficLimit: t('users.invalidLimit') })
+      return
+    }
+    const expireAt = user && expire === toDateInput(user.expireAt) ? user.expireAt : fromDateInput(expire)
+    save.mutate({ name, note, enabled, resetPeriod, trafficLimit, speedLimitMbps: Number(speedLimit), quotaAction: trafficLimit ? quotaAction : 'block', throttledSpeedMbps: Number(throttledSpeed), expireAt, amneziaKey, subHidden })
   }
 
   return (
-    <Dialog open onClose={onClose} title={user ? t('users.editTitle', { name: user.name }) : t('users.createTitle')}>
-      <form onSubmit={submit} className="space-y-4">
-        <Field label={t('users.name')} hint={t('users.nameHint')} error={errors.name}>
-          {(id) => <Input id={id} value={name} onChange={(e) => setName(e.target.value)} maxLength={64} autoFocus required />}
-        </Field>
-        <Field label={t('users.note')} error={errors.note}>
-          {(id) => <Input id={id} value={note} onChange={(e) => setNote(e.target.value)} placeholder={t('users.notePlaceholder')} maxLength={500} />}
-        </Field>
-        <div className="grid gap-4 sm:grid-cols-2">
-          <Field label={t('users.trafficLimit')} hint={t('users.trafficLimitHint')} error={errors.trafficLimit}>
-            {(id) => <Input id={id} inputMode="decimal" value={limitGb} onChange={(e) => setLimitGb(e.target.value)} />}
+    <Dialog open busy={save.isPending} onClose={onClose} title={user ? t('users.editTitle', { name: user.name }) : t('users.createTitle')}>
+      <form onSubmit={submit}>
+        <fieldset disabled={save.isPending} className="min-w-0 space-y-4">
+          <Field label={t('users.name')} hint={t('users.nameHint')} error={errors.name}>
+            {(id) => <Input id={id} value={name} onChange={(e) => setName(e.target.value)} maxLength={64} autoFocus required />}
           </Field>
-          <Field label={t('users.resetPeriod')} error={errors.resetPeriod}>
-            {(id) => (
-              <Select id={id} value={resetPeriod} onChange={(e) => setResetPeriod(e.target.value as ResetPeriod)}>
-                {resetPeriods.map((p) => (
-                  <option key={p} value={p}>
-                    {t(`users.reset.${p}`)}
-                  </option>
-                ))}
-              </Select>
-            )}
+          <Field label={t('users.note')} error={errors.note}>
+            {(id) => <Input id={id} value={note} onChange={(e) => setNote(e.target.value)} placeholder={t('users.notePlaceholder')} maxLength={500} />}
           </Field>
-        </div>
-        <section className="overflow-hidden rounded-xl border bg-muted/20">
-          <div className="flex items-center gap-2 border-b px-4 py-3 text-sm font-medium">
-            <Gauge className="h-4 w-4 text-muted-foreground" />
-            {t('users.speedTitle')}
-          </div>
-          <div className="divide-y px-4">
-            {Number(limitGb) > 0 && (
-              <Field className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_190px] items-center gap-3 py-3" label={t('users.quotaAction')} error={errors.quotaAction}>
-                {(id) => (
-                  <Select id={id} value={quotaAction} onChange={(e) => setQuotaAction(e.target.value as QuotaAction)}>
-                    <option value="block">{t('users.quotaBlock')}</option>
-                    <option value="throttle">{t('users.quotaThrottle')}</option>
-                  </Select>
-                )}
-              </Field>
-            )}
-            {Number(limitGb) > 0 && quotaAction === 'throttle' && (
-              <Field className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_180px] items-center gap-3 py-3 [&>p]:sm:col-start-2" label={t('users.throttledSpeed')} error={errors.throttledSpeedMbps}>
-                {(id) => <Input id={id} type="number" min="1" step="1" value={throttledSpeed} onChange={(e) => setThrottledSpeed(e.target.value)} required />}
-              </Field>
-            )}
-            <Field className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_180px] items-center gap-3 py-3 [&>p]:sm:col-start-2" label={t('users.speedLimit')} error={errors.speedLimitMbps}>
-              {(id) => <Input id={id} type="number" min="0" step="1" value={speedLimit} onChange={(e) => setSpeedLimit(e.target.value)} />}
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label={t('users.trafficLimit')} hint={t('users.trafficLimitHint')} error={errors.trafficLimit}>
+              {(id) => <Input id={id} inputMode="decimal" value={limitGb} onChange={(e) => setLimitGb(e.target.value)} />}
+            </Field>
+            <Field label={t('users.resetPeriod')} error={errors.resetPeriod}>
+              {(id) => (
+                <Select id={id} value={resetPeriod} onChange={(e) => setResetPeriod(e.target.value as ResetPeriod)}>
+                  {resetPeriods.map((p) => (
+                    <option key={p} value={p}>
+                      {t(`users.reset.${p}`)}
+                    </option>
+                  ))}
+                </Select>
+              )}
             </Field>
           </div>
-          <p className="border-t px-4 py-3 text-xs leading-relaxed text-muted-foreground">{t('users.speedCardHint')}</p>
-        </section>
-        <Field label={t('users.expireAt')} hint={t('users.expireAtHint')} error={errors.expireAt}>
-          {(id) => <Input id={id} type="date" value={expire} onChange={(e) => setExpire(e.target.value)} />}
-        </Field>
-        {inbounds.data && inbounds.data.length > 0 && (
-          <div>
-            <div className="text-sm font-medium">{t('users.inSub')}</div>
-            <p className="mb-2 text-xs text-muted-foreground">{t('users.inSubHint')}</p>
-            <div className="divide-y rounded-xl border">
-              {inbounds.data.map((ib) => (
-                <div key={ib.id} className="flex items-center justify-between gap-3 px-3.5 py-2.5">
-                  <div className="min-w-0">
-                    <div className="truncate text-sm">{ib.remark}</div>
-                    <div className="truncate text-xs text-muted-foreground">
-                      {kindLabel(ib.protocol, ib.transport)}
-                      {!ib.enabled && ` · ${t('users.inboundOff')}`}
-                    </div>
-                  </div>
-                  <Switch
-                    checked={!subHidden.includes(ib.id)}
-                    onChange={(on) => setSubHidden((h) => (on ? h.filter((x) => x !== ib.id) : [...h, ib.id]))}
-                    label={ib.remark}
-                  />
-                </div>
-              ))}
+          <section className="overflow-hidden rounded-xl border bg-muted/20">
+            <div className="flex items-center gap-2 border-b px-4 py-3 text-sm font-medium">
+              <Gauge className="h-4 w-4 text-muted-foreground" />
+              {t('users.speedTitle')}
             </div>
-          </div>
-        )}
-        <Field label={t('users.amneziaKey')} hint={t('users.amneziaKeyHint')} error={errors.amneziaKey}>
-          {(id) => (
-            <textarea
-              id={id}
-              rows={2}
-              value={amneziaKey}
-              onChange={(e) => setAmneziaKey(e.target.value)}
-              placeholder="vpn://…"
-              spellCheck={false}
-              className="w-full rounded-xl border border-input bg-card px-3.5 py-2.5 font-mono text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            />
+            <div className="divide-y px-4">
+              {quotaGb > 0 && (
+                <Field className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_190px] items-center gap-3 py-3" label={t('users.quotaAction')} error={errors.quotaAction}>
+                  {(id) => (
+                    <Select id={id} value={quotaAction} onChange={(e) => setQuotaAction(e.target.value as QuotaAction)}>
+                      <option value="block">{t('users.quotaBlock')}</option>
+                      <option value="throttle">{t('users.quotaThrottle')}</option>
+                    </Select>
+                  )}
+                </Field>
+              )}
+              {quotaGb > 0 && quotaAction === 'throttle' && (
+                <Field className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_180px] items-center gap-3 py-3 [&>p]:sm:col-start-2" label={t('users.throttledSpeed')} error={errors.throttledSpeedMbps}>
+                  {(id) => <Input id={id} type="number" min="1" step="1" value={throttledSpeed} onChange={(e) => setThrottledSpeed(e.target.value)} required />}
+                </Field>
+              )}
+              <Field className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_180px] items-center gap-3 py-3 [&>p]:sm:col-start-2" label={t('users.speedLimit')} error={errors.speedLimitMbps}>
+                {(id) => <Input id={id} type="number" min="0" max="1000000" step="1" required value={speedLimit} onChange={(e) => setSpeedLimit(e.target.value)} />}
+              </Field>
+            </div>
+            <p className="border-t px-4 py-3 text-xs leading-relaxed text-muted-foreground">{t('users.speedCardHint')}</p>
+          </section>
+          <Field label={t('users.expireAt')} hint={t('users.expireAtHint')} error={errors.expireAt}>
+            {(id) => <Input id={id} type="date" value={expire} onChange={(e) => setExpire(e.target.value)} />}
+          </Field>
+          {inbounds.isPending && <p role="status" className="text-sm">{t('users.inSub')} · {t('common.loading')}</p>}
+          {inbounds.isError && (
+            <div role="alert" className="flex flex-wrap items-center justify-between gap-2 text-sm text-destructive">
+              {t('users.inboundsError')}
+              <Button type="button" size="sm" variant="secondary" disabled={inbounds.isFetching} onClick={() => inbounds.refetch()}>{t('common.retry')}</Button>
+            </div>
           )}
-        </Field>
-        <div className="flex items-start justify-between gap-4 rounded-xl bg-muted/60 p-3.5">
-          <div>
-            <div className="text-sm font-medium">{t('users.enabled')}</div>
-            <div className="text-xs text-muted-foreground">{t('users.enabledHint')}</div>
+          {inbounds.data && inbounds.data.length > 0 && (
+            <div>
+              <div className="text-sm font-medium">{t('users.inSub')}</div>
+              <p className="mb-2 text-xs text-muted-foreground">{t('users.inSubHint')}</p>
+              <div className="divide-y rounded-xl border">
+                {inbounds.data.map((ib) => (
+                  <div key={ib.id} className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                    <div className="min-w-0">
+                      <div className="truncate text-sm">{ib.remark}</div>
+                      <div className="truncate text-xs text-muted-foreground">
+                        {kindLabel(ib.protocol, ib.transport)}
+                        {!ib.enabled && ` · ${t('users.inboundOff')}`}
+                      </div>
+                    </div>
+                    <Switch
+                      checked={!subHidden.includes(ib.id)}
+                      onChange={(on) => setSubHidden((h) => (on ? h.filter((x) => x !== ib.id) : [...h, ib.id]))}
+                      label={ib.remark}
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+          <Field label={t('users.amneziaKey')} hint={t('users.amneziaKeyHint')} error={errors.amneziaKey}>
+            {(id) => (
+              <textarea
+                id={id}
+                rows={2}
+                value={amneziaKey}
+                onChange={(e) => setAmneziaKey(e.target.value)}
+                placeholder="vpn://…"
+                spellCheck={false}
+                className="w-full rounded-xl border border-input bg-card px-3.5 py-2.5 font-mono text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              />
+            )}
+          </Field>
+          <div className="flex items-start justify-between gap-4 rounded-xl bg-muted/60 p-3.5">
+            <div>
+              <div className="text-sm font-medium">{t('users.enabled')}</div>
+              <div className="text-xs text-muted-foreground">{t('users.enabledHint')}</div>
+            </div>
+            <Switch checked={enabled} onChange={setEnabled} label={t('users.enabled')} />
           </div>
-          <Switch checked={enabled} onChange={setEnabled} label={t('users.enabled')} />
-        </div>
-        {errors.form && <p className="text-sm text-destructive">{errors.form}</p>}
-        <div className="flex justify-end gap-2 pt-2">
-          <Button type="button" variant="secondary" onClick={onClose}>
-            {t('common.cancel')}
-          </Button>
-          <Button type="submit" disabled={save.isPending}>
-            {t('common.save')}
-          </Button>
-        </div>
+          {errors.form && <p className="text-sm text-destructive">{errors.form}</p>}
+          <div className="flex justify-end gap-2 pt-2">
+            <Button type="button" variant="secondary" onClick={onClose}>
+              {t('common.cancel')}
+            </Button>
+            <Button type="submit" disabled={save.isPending || (!user && !inbounds.data)}>
+              {t('common.save')}
+            </Button>
+          </div>
+        </fieldset>
       </form>
     </Dialog>
   )
@@ -629,12 +655,12 @@ function UserDetails({ user, online, onClose, onEdit }: { user: User; online?: O
               </Button>
             </div>
             <div className="flex gap-2">
-              <Button variant="ghost" size="sm" onClick={onEdit}>
+              <Button variant="ghost" size="sm" disabled={extend.isPending} onClick={onEdit}>
                 <Pencil className="h-4 w-4" />
                 {t('common.edit')}
               </Button>
               <Button variant="secondary" size="sm" onClick={onClose}>
-                OK
+                {t('common.close')}
               </Button>
             </div>
           </div>

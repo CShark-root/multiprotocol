@@ -65,32 +65,27 @@ func (s *Store) NodeByToken(ctx context.Context, tokenHash string) (Node, error)
 }
 
 func (s *Store) CreateNode(ctx context.Context, name, host, tokenHash string, now time.Time) (Node, error) {
-	res, err := s.db.ExecContext(ctx, `INSERT INTO nodes (name, host, token_hash, created_at) VALUES (?, ?, ?, ?)`,
-		name, host, tokenHash, now.Unix())
-	if err != nil {
-		return Node{}, err
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return Node{}, err
-	}
-	return s.GetNode(ctx, id)
+	saved, err := scanNode(s.db.QueryRowContext(ctx, `INSERT INTO nodes (id, name, host, token_hash, created_at)
+		VALUES ((SELECT max(highest, coalesce((SELECT max(id) FROM nodes), 0)) + 1 FROM deleted_ids WHERE entity='nodes'),
+			?, ?, ?, ?) RETURNING `+nodeColumns,
+		name, host, tokenHash, now.Unix()))
+	return saved, notFound(err)
 }
 
 func (s *Store) UpdateNode(ctx context.Context, id int64, name, host string) (Node, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE nodes SET name = ?, host = ? WHERE id = ?`, name, host, id)
-	if err != nil {
-		return Node{}, err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return Node{}, ErrNotFound
-	}
-	return s.GetNode(ctx, id)
+	saved, err := scanNode(s.db.QueryRowContext(ctx, `UPDATE nodes SET name = ?, host = ? WHERE id = ? RETURNING `+nodeColumns, name, host, id))
+	return saved, notFound(err)
 }
 
 func (s *Store) SetNodeToken(ctx context.Context, id int64, tokenHash string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE nodes SET token_hash = ? WHERE id = ?`, tokenHash, id)
-	return err
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		var saved int64
+		if err := tx.QueryRowContext(ctx, `UPDATE nodes SET token_hash=?, last_seen=0 WHERE id=? RETURNING id`, tokenHash, id).Scan(&saved); err != nil {
+			return notFound(err)
+		}
+		_, err := tx.ExecContext(ctx, `DELETE FROM node_commands WHERE node_id=?`, id)
+		return err
+	})
 }
 
 func (s *Store) TouchNode(ctx context.Context, id int64, now time.Time) error {
@@ -117,21 +112,32 @@ func (s *Store) DeleteNode(ctx context.Context, id int64) error {
 
 // WithNodeHosts подставляет адрес узла в подключения других серверов, у
 // которых свой адрес не задан: ссылки клиентов ведут на нужный сервер.
-func (s *Store) WithNodeHosts(ctx context.Context, list []Inbound) []Inbound {
+func (s *Store) WithNodeHosts(ctx context.Context, list []Inbound) ([]Inbound, error) {
 	nodes, err := s.ListNodes(ctx)
-	if err != nil || len(nodes) == 0 {
-		return list
+	if err != nil {
+		return nil, err
 	}
 	host := map[int64]string{}
 	for _, n := range nodes {
 		host[n.ID] = n.Host
 	}
-	for i := range list {
-		if list[i].NodeID > 0 && list[i].Address == "" {
-			list[i].Address = host[list[i].NodeID]
+	out := list[:0]
+	for _, ib := range list {
+		if ib.NodeID > 0 {
+			addr, exists := host[ib.NodeID]
+			if !exists {
+				continue
+			}
+			if ib.Address == "" {
+				ib.Address = addr
+			}
+			if ib.Address == "" {
+				continue
+			}
 		}
+		out = append(out, ib)
 	}
-	return list
+	return out, nil
 }
 
 // SetNodeBilling задаёт оплату VPS (paidUntil nil — не задано).
@@ -148,4 +154,23 @@ func (s *Store) SetNodeBilling(ctx context.Context, id int64, paidUntil *time.Ti
 		return ErrNotFound
 	}
 	return nil
+}
+
+// RecordNodeTraffic commits the receipt and counters together, including across panel restarts.
+func (s *Store) RecordNodeTraffic(ctx context.Context, id int64, batch string, amounts map[int64]TrafficAmount, now time.Time, detailed bool) (bool, error) {
+	var accepted bool
+	err := s.inTrafficTx(ctx, func(tx *trafficTx) error {
+		result, err := tx.ExecContext(ctx, `UPDATE nodes SET last_traffic_id = ?
+			WHERE id = ? AND (last_traffic_id <> ? OR ? = '')`, batch, id, batch, batch)
+		if err != nil {
+			return err
+		}
+		rows, err := result.RowsAffected()
+		if err != nil || rows == 0 {
+			return err
+		}
+		accepted = true
+		return addTrafficSample(ctx, tx, amounts, now, detailed)
+	})
+	return accepted && err == nil, err
 }

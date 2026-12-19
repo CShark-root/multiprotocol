@@ -17,9 +17,10 @@ import (
 // after a restart; Restart is nil when the panel cannot restart itself
 // (dev mode, no service manager).
 type PanelConfig struct {
-	DataDir string
-	Current config.Config
-	Restart func()
+	DataDir    string
+	Current    config.Config
+	Restart    func()
+	WebRestore bool
 }
 
 type panelSettingsDTO struct {

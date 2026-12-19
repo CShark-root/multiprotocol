@@ -17,9 +17,24 @@ func TestSharePorts(t *testing.T) {
 		{ID: 2, Protocol: "vless-sb", Port: 443, Enabled: true, Settings: re("www.apple.com")},
 		{ID: 3, Protocol: "vless-sb", Port: 8443, Enabled: true, Settings: re("www.apple.com")}, // своего Xray нет — сам
 	}
-	out, cfg := SharePorts(list)
+	out, cfg, err := SharePorts(list, Routing{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if cfg == nil {
 		t.Fatal("no splitter config")
+	}
+	bad := append([]store.Inbound(nil), list...)
+	bad[1].Settings = re("WWW.MICROSOFT.COM")
+	if _, _, err := SharePorts(bad, Routing{}, ""); err == nil {
+		t.Fatal("ambiguous SNI")
+	}
+	bad[1].Settings.Reality = nil
+	if _, _, err := SharePorts(bad, Routing{}, ""); err == nil {
+		t.Fatal("missing Reality accepted")
+	}
+	if _, err := SingBox(bad, nil, Routing{}); err == nil {
+		t.Fatal("missing Reality compiled")
 	}
 	var c sniproxy.Config
 	json.Unmarshal(cfg, &c)
@@ -35,7 +50,13 @@ func TestSharePorts(t *testing.T) {
 	if list[0].Port != 443 || list[0].Settings.Sockopt != nil {
 		t.Fatal("SharePorts changed the input")
 	}
-	if _, cfg := SharePorts(list[:1]); cfg != nil {
+	list[1].ID = 4001
+	list[2].Port = 61001
+	moved, _, err := SharePorts(list, Routing{}, "127.0.0.1:61002", 61003)
+	if err != nil || moved[0].Port != 61004 || moved[1].Port != 61005 {
+		t.Fatalf("port conflict: %v %v", moved, err)
+	}
+	if _, cfg, err := SharePorts(list[:1], Routing{}, ""); err != nil || cfg != nil {
 		t.Fatal("splitter without vless-sb")
 	}
 }

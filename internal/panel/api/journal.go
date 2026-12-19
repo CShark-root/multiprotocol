@@ -44,13 +44,18 @@ func (s *server) streamLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rc := http.NewResponseController(w)
-	rc.SetWriteDeadline(time.Time{}) // the server's WriteTimeout would cut the stream
+	// Bound each write separately so slow clients cannot hold a stream forever.
+	defer rc.SetWriteDeadline(time.Time{})
+	rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
-	rc.Flush()
+	if rc.Flush() != nil {
+		return
+	}
+	rc.SetWriteDeadline(time.Time{})
 
 	live, unsubscribe := s.Journal.Subscribe()
 	defer unsubscribe()
@@ -58,6 +63,8 @@ func (s *server) streamLogs(w http.ResponseWriter, r *http.Request) {
 	defer heartbeat.Stop()
 	for {
 		select {
+		case <-s.Stopping:
+			return
 		case <-r.Context().Done():
 			return
 		case e := <-live:
@@ -65,16 +72,23 @@ func (s *server) streamLogs(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			b, _ := json.Marshal(e)
+			rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			if _, err := fmt.Fprintf(w, "data: %s\n\n", b); err != nil {
 				return
 			}
-			rc.Flush()
 		case <-heartbeat.C:
+			if _, ok := s.currentAdmin(r); !ok {
+				return
+			}
+			rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
 				return
 			}
-			rc.Flush()
 		}
+		if rc.Flush() != nil {
+			return
+		}
+		rc.SetWriteDeadline(time.Time{})
 	}
 }
 

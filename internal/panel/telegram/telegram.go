@@ -27,7 +27,9 @@ type Bot struct {
 	http  *http.Client
 }
 
-func New(token string) *Bot { return &Bot{Token: token, http: &http.Client{Timeout: 60 * time.Second}} }
+func New(token string) *Bot {
+	return &Bot{Token: token, http: &http.Client{Timeout: 60 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+}
 
 func (b *Bot) url(method string) string {
 	return "https://api.telegram.org/bot" + b.Token + "/" + method
@@ -50,8 +52,11 @@ func (b *Bot) do(req *http.Request, out any) error {
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&r); err != nil {
 		return fmt.Errorf("telegram: HTTP %d", resp.StatusCode)
 	}
+	if r.OK && resp.StatusCode/100 != 2 {
+		return fmt.Errorf("telegram: HTTP %d", resp.StatusCode)
+	}
 	if !r.OK {
-		return errors.New("telegram: " + r.Description)
+		return errors.New("telegram: " + strings.ReplaceAll(r.Description, b.Token, "***"))
 	}
 	if out != nil {
 		return json.Unmarshal(r.Result, out)

@@ -2,15 +2,138 @@ package service
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"panel/internal/panel/domain"
 	"panel/internal/panel/store"
 	"panel/internal/panel/subscription"
 	"panel/internal/panel/tlsutil"
 )
+
+func TestDomainKeyRecoveryAndTLS(t *testing.T) {
+	dir := t.TempDir()
+	const host = "vpn.duckdns.org"
+	create := func(name string) *domain.Cert {
+		t.Helper()
+		pem, key, _, err := tlsutil.SelfSignedFor(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := domain.ParseCert([]byte(pem), []byte(key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	old, next := create(host), create(host)
+	if err := saveDomainPair(dir, old); err != nil {
+		t.Fatal(err)
+	}
+	block := filepath.Join(dir, "cert.pem.new")
+	if err := os.Mkdir(block, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveDomainPair(dir, next); err == nil {
+		t.Fatal("expected blocked certificate write")
+	}
+	if _, err := tls.LoadX509KeyPair(filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(block); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "key.pending"), next.KeyPEM, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cert.pem"), next.CertPEM, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := recoverDomainKey(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tls.LoadX509KeyPair(filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")); err != nil {
+		t.Fatal(err)
+	}
+	fallback := create("fallback.example.org")
+	pair, err := tls.X509KeyPair(fallback.CertPEM, fallback.KeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &Domains{log: slog.Default(), now: time.Now}
+	d.setCert(old)
+	srv := httptest.NewUnstartedServer(http.NotFoundHandler())
+	srv.TLS = &tls.Config{GetCertificate: d.GetCertificate(pair)}
+	srv.StartTLS()
+	defer srv.Close()
+	check := func(want *domain.Cert) {
+		t.Helper()
+		roots := x509.NewCertPool()
+		roots.AppendCertsFromPEM(want.CertPEM)
+		conn, err := tls.Dial("tcp", srv.Listener.Addr().String(), &tls.Config{RootCAs: roots, ServerName: want.Domain})
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.Close()
+	}
+	check(old)
+	d.setCert(next)
+	check(next)
+	check(fallback)
+}
+
+func TestDomainCertificateSelection(t *testing.T) {
+	const name = "vpn.duckdns.org"
+	pem, key, _, err := tlsutil.SelfSignedFor(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, otherKey, _, err := tlsutil.SelfSignedFor("other.duckdns.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := domain.ParseCert([]byte(pem), []byte(otherKey)); err == nil {
+		t.Fatal("mismatched key accepted")
+	}
+	fallback, err := tls.X509KeyPair([]byte(other), []byte(otherKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := domain.ParseCert([]byte(pem), []byte(key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &Domains{log: slog.Default()}
+	d.setCert(c)
+	choose := d.GetCertificate(fallback)
+	leaf := d.cert.Load().pair.Leaf
+	for _, tc := range []struct {
+		name  string
+		now   time.Time
+		match bool
+	}{
+		{name, leaf.NotBefore.Add(-time.Second), false},
+		{strings.ToUpper(name), leaf.NotBefore, true},
+		{name, leaf.NotAfter.Add(-time.Second), true},
+		{name, leaf.NotAfter, false},
+		{"other.duckdns.org", leaf.NotBefore, false},
+		{"", leaf.NotBefore, false},
+	} {
+		d.now = func() time.Time { return tc.now }
+		got, err := choose(&tls.ClientHelloInfo{ServerName: tc.name})
+		if err != nil || got == nil || got.Leaf.Equal(leaf) != tc.match || (d.CertFor(tc.name) != nil) != tc.match {
+			t.Fatalf("wrong selection for %q at %v", tc.name, tc.now)
+		}
+	}
+}
 
 func TestDomainCertForInbounds(t *testing.T) {
 	ctx := context.Background()

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowDown,
   ArrowUp,
@@ -67,6 +67,8 @@ export function RoutingPage() {
   const routing = useQuery({ queryKey: ['routing'], queryFn: api.routing.get })
   const users = useQuery({ queryKey: ['users'], queryFn: api.users.list })
   const [draft, setDraft] = useState<RoutingSettings | null>(null)
+  const [hostsText, setHostsText] = useState<string | null>(null)
+  const writing = useIsMutating({ mutationKey: ['routing-write'] }) > 0
   const [error, setError] = useState('')
 
   // The draft follows the server until the admin changes something.
@@ -85,23 +87,25 @@ export function RoutingPage() {
   }
 
   const save = useMutation({
+    mutationKey: ['routing-write'],
     mutationFn: () => api.routing.save(s!),
     onSuccess: (data) => {
       qc.setQueryData(['routing'], data)
       setDraft(null)
+      setHostsText(null)
       qc.invalidateQueries({ queryKey: ['routing', 'history'] })
       setError('')
     },
-    onError: (err) => setError(err instanceof ApiError && err.field ? `${err.field}: ${err.message}` : t('common.error')),
+    onError: (err) => setError(err instanceof ApiError ? err.message : t('common.error')),
   })
 
   if (routing.isPending) return <p className="text-sm text-muted-foreground">{t('common.loading')}</p>
-  if (routing.isError || !s) return <p className="text-sm text-destructive">{t('common.error')}</p>
+  if (!s) return <Button variant="secondary" onClick={() => routing.refetch()}>{t('common.retry')}</Button>
 
   return (
     <>
       <PageHeader title={t('routing.title')} subtitle={t('routing.subtitle')} />
-      <div className="mx-auto max-w-3xl">
+      <div inert={writing} aria-busy={writing} className="mx-auto max-w-3xl">
         <Tabs tabs={routingTabs} value={tab} onChange={choose} label={(v) => t(`routing.tab_${v}`)} />
         <div className="space-y-4">
           {tab === 'basic' && (
@@ -131,12 +135,17 @@ export function RoutingPage() {
           )}
           {tab === 'exits' && (
             <>
-              <WarpCard s={s} edit={edit} onServer={accept} />
+              <WarpCard s={s} edit={edit} onServer={accept} modeChanged={s.warp.mode !== base?.warp.mode} />
               <OutboundsCard s={s} edit={edit} />
             </>
           )}
-          {tab === 'dns' && <DnsCard s={s} edit={edit} />}
-          {tab === 'history' && <HistoryCard onServer={accept} />}
+          {tab === 'dns' && <DnsCard s={s} edit={edit} raw={hostsText} setRaw={setHostsText} />}
+          {tab === 'history' && <HistoryCard dirty={dirty} onServer={(data) => {
+            qc.setQueryData(['routing'], data)
+            setDraft(null)
+            setHostsText(null)
+            setError('')
+          }} />}
         </div>
       </div>
 
@@ -148,14 +157,16 @@ export function RoutingPage() {
           <div className="flex gap-2">
             <Button
               variant="secondary"
+              disabled={writing}
               onClick={() => {
                 setDraft(null)
+                setHostsText(null)
                 setError('')
               }}
             >
               {t('common.cancel')}
             </Button>
-            <Button disabled={save.isPending || !dirty} onClick={() => save.mutate()}>
+            <Button disabled={writing || !dirty} onClick={() => save.mutate()}>
               {t('routing.apply')}
             </Button>
           </div>
@@ -181,10 +192,13 @@ function TraceLine({ label, tr }: { label: string; tr: Trace }) {
   )
 }
 
-function WarpCard({ s, edit, onServer }: CardProps & { onServer: (d: RoutingSettings) => void }) {
+function WarpCard({ s, edit, onServer, modeChanged }: CardProps & { onServer: (d: RoutingSettings) => void; modeChanged: boolean }) {
   const { t } = useTranslation()
   const [license, setLicense] = useState('')
   const [showLicense, setShowLicense] = useState(false)
+  const [selected, setSelected] = useState<'wireguard' | 'masque' | null>(null)
+  const transport = selected ?? s.warp.transport ?? 'wireguard'
+  const switching = s.warp.registered && transport !== s.warp.transport
   const [confirmDelete, setConfirmDelete] = useState(false)
   const fail = (err: unknown) => (err instanceof ApiError ? err.message : t('common.error'))
   // Перевыпуск: регистрация у Cloudflare, затем несколько секунд, пока Xray
@@ -193,7 +207,8 @@ function WarpCard({ s, edit, onServer }: CardProps & { onServer: (d: RoutingSett
   const [settling, setSettling] = useState(false)
   const [grow, setGrow] = useState(false)
   const register = useMutation({
-    mutationFn: api.routing.registerWarp,
+    mutationKey: ['routing-write'],
+    mutationFn: () => api.routing.registerWarp(transport),
     onMutate: () => {
       // Заливка стартует с нуля: ширина меняется кадром позже, чтобы сработал переход.
       setGrow(false)
@@ -201,15 +216,25 @@ function WarpCard({ s, edit, onServer }: CardProps & { onServer: (d: RoutingSett
     },
     onSuccess: (d) => {
       onServer(d)
+      setSelected(null)
+      setShowLicense(false)
+      setLicense('')
+      check.reset()
       setSettling(true)
       setTimeout(() => {
         setSettling(false)
-        check.mutate()
       }, settleMs)
     },
   })
-  const setKey = useMutation({ mutationFn: () => api.routing.warpLicense(license), onSuccess: (d) => (onServer(d), setLicense(''), setShowLicense(false)) })
-  const remove = useMutation({ mutationFn: api.routing.deleteWarp, onSuccess: (d) => (onServer(d), setConfirmDelete(false)) })
+  const setKey = useMutation({ mutationKey: ['routing-write'], mutationFn: () => api.routing.warpLicense(license.trim()), onSuccess: (d) => (onServer(d), setLicense(''), setShowLicense(false)) })
+  const remove = useMutation({ mutationKey: ['routing-write'], mutationFn: api.routing.deleteWarp, onSuccess: (d) => {
+    onServer(d)
+    setSelected(null)
+    setConfirmDelete(false)
+    setShowLicense(false)
+    setLicense('')
+    check.reset()
+  } })
   const check = useMutation({ mutationFn: api.routing.checkWarp })
   const reissuing = register.isPending || settling
   const w = s.warp
@@ -221,6 +246,16 @@ function WarpCard({ s, edit, onServer }: CardProps & { onServer: (d: RoutingSett
       hint={t('routing.warpHint')}
       actions={w.registered ? <Badge tone={w.warpPlus ? 'accent' : 'success'}>{w.warpPlus ? 'WARP+' : t('routing.warpFree')}</Badge> : undefined}
     >
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        {(['wireguard','masque'] as const).map((kind) => (
+          <Button key={kind} type="button" size="sm" variant={transport === kind ? 'primary' : 'secondary'} aria-pressed={transport === kind} disabled={reissuing || remove.isPending || setKey.isPending} onClick={() => {setSelected(kind); setConfirmDelete(false); register.reset()}}>
+            {kind === 'masque' ? 'MASQUE' : 'WireGuard'}
+          </Button>
+        ))}
+        {switching && <Button size="sm" disabled={reissuing || modeChanged} onClick={() => register.mutate()}>{register.isPending ? t('routing.warpRegistering') : t('routing.warpSwitch')}</Button>}
+      </div>
+      {switching && <p className="mb-3 text-xs text-muted-foreground">{t('routing.warpSwitchHint')}</p>}
+      {w.registered && register.isError && <p className="text-sm text-destructive">{fail(register.error)}</p>}
       {!w.registered ? (
         <div className="space-y-3">
           <p className="text-sm text-muted-foreground">{t('routing.warpIntro')}</p>
@@ -236,6 +271,7 @@ function WarpCard({ s, edit, onServer }: CardProps & { onServer: (d: RoutingSett
             {(['off', 'rules', 'all'] as const).map((m) => (
               <button
                 key={m}
+                aria-pressed={w.mode === m}
                 type="button"
                 onClick={() => edit((d) => (d.warp.mode = m))}
                 className={
@@ -282,7 +318,10 @@ function WarpCard({ s, edit, onServer }: CardProps & { onServer: (d: RoutingSett
             {w.address6 && <span className="font-mono"> · {w.address6}</span>}
           </div>
 
-          {check.data && (
+          {modeChanged && <p className="text-sm text-muted-foreground">{t('routing.resolveDraft')}</p>}
+          {remove.isError && <p role="alert" className="text-sm text-destructive">{fail(remove.error)}</p>}
+          {check.isError && <p role="alert" className="text-sm text-destructive">{fail(check.error)}</p>}
+          {check.data && !modeChanged && !switching && (
             <div className="space-y-1.5 rounded-xl border p-3.5">
               <TraceLine label={t('routing.checkDirect')} tr={check.data.direct} />
               {check.data.warp ? (
@@ -293,10 +332,10 @@ function WarpCard({ s, edit, onServer }: CardProps & { onServer: (d: RoutingSett
             </div>
           )}
 
-          {showLicense && (
+          {showLicense && w.transport === 'wireguard' && (
             <div className="flex gap-2">
               <Input value={license} onChange={(e) => setLicense(e.target.value)} placeholder="xxxxxxxx-xxxxxxxx-xxxxxxxx" />
-              <Button onClick={() => setKey.mutate()} disabled={setKey.isPending || license.trim().length < 8}>
+              <Button onClick={() => setKey.mutate()} disabled={modeChanged || switching || reissuing || setKey.isPending || license.trim().length < 8}>
                 {t('common.save')}
               </Button>
             </div>
@@ -310,17 +349,17 @@ function WarpCard({ s, edit, onServer }: CardProps & { onServer: (d: RoutingSett
                 <Button variant="secondary" size="sm" onClick={() => setConfirmDelete(false)}>
                   {t('common.cancel')}
                 </Button>
-                <Button variant="danger" size="sm" disabled={remove.isPending} onClick={() => remove.mutate()}>
+                <Button variant="danger" size="sm" disabled={modeChanged || reissuing || remove.isPending} onClick={() => remove.mutate()}>
                   {t('common.delete')}
                 </Button>
               </div>
             </div>
           ) : (
             <div className="flex flex-wrap gap-2">
-              <Button variant="secondary" size="sm" disabled={check.isPending || w.mode === 'off' || reissuing} onClick={() => check.mutate()}>
+              <Button variant="secondary" size="sm" disabled={check.isPending || modeChanged || switching || w.mode === 'off' || reissuing} onClick={() => check.mutate()}>
                 {check.isPending ? t('routing.checking') : t('routing.check')}
               </Button>
-              {!showLicense && (
+              {!showLicense && w.transport === 'wireguard' && (
                 <Button variant="ghost" size="sm" disabled={reissuing} onClick={() => setShowLicense(true)}>
                   {t('routing.warpPlusKey')}
                 </Button>
@@ -329,7 +368,7 @@ function WarpCard({ s, edit, onServer }: CardProps & { onServer: (d: RoutingSett
                 variant="ghost"
                 size="sm"
                 className={cn('relative overflow-hidden', reissuing && 'disabled:opacity-100')}
-                disabled={reissuing}
+                disabled={modeChanged || reissuing || switching || remove.isPending || setKey.isPending}
                 onClick={() => register.mutate()}
                 title={t('routing.warpReissueHint')}
               >
@@ -341,9 +380,9 @@ function WarpCard({ s, edit, onServer }: CardProps & { onServer: (d: RoutingSett
                   />
                 )}
                 <RefreshCw className={cn('relative h-4 w-4', reissuing && 'animate-spin')} />
-                <span className="relative">{register.isPending ? t('routing.warpRegistering') : settling ? t('routing.warpApplying') : t('routing.warpReissue')}</span>
+                <span className="relative">{register.isPending && !switching ? t('routing.warpRegistering') : settling ? t('routing.warpApplying') : t('routing.warpReissue')}</span>
               </Button>
-              <Button variant="ghost" size="sm" disabled={reissuing} onClick={() => setConfirmDelete(true)}>
+              <Button variant="ghost" size="sm" disabled={reissuing || switching || setKey.isPending} onClick={() => setConfirmDelete(true)}>
                 <Trash2 className="h-4 w-4" />
                 {t('common.delete')}
               </Button>
@@ -607,16 +646,16 @@ function RuleDialog({
 const dnsUpstreams = ['cloudflare', 'google', 'quad9', 'adguard', 'system', 'custom']
 const extraPresets = ['yandex', 'cloudflare', 'google', 'quad9', 'adguard']
 
-function DnsCard({ s, edit }: CardProps) {
+function DnsCard({ s, edit, raw, setRaw }: CardProps & { raw: string | null; setRaw: (v: string) => void }) {
   const { t } = useTranslation()
-  const [hostsText, setHostsText] = useState(() => (s.dns.hosts ?? []).map((h) => `${h.name} ${h.ip}`).join('\n'))
+  const hostsText = raw ?? (s.dns.hosts ?? []).map((h) => `${h.name} ${h.ip}`).join('\n')
   const commitHosts = (text: string) =>
     edit((d) => {
       d.dns.hosts = text
         .split('\n')
         .map((l) => l.trim().split(/\s+/))
         .filter((p) => p[0])
-        .map(([name, ip]) => ({ name, ip: ip ?? '' }))
+        .map(([name, ...ip]) => ({ name, ip: ip.join(' ') }))
     })
   const extra = s.dns.extra ?? []
   const addRu = () =>
@@ -739,8 +778,10 @@ function DnsCard({ s, edit }: CardProps) {
                 id={id}
                 rows={3}
                 value={hostsText}
-                onChange={(e) => setHostsText(e.target.value)}
-                onBlur={() => commitHosts(hostsText)}
+                onChange={(e) => {
+                  setRaw(e.target.value)
+                  commitHosts(e.target.value)
+                }}
                 placeholder="router.lan 192.168.1.1"
                 className="w-full rounded-xl border border-input bg-card px-3 py-2 font-mono text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
               />
@@ -907,7 +948,7 @@ function OutboundsCard({ s, edit }: CardProps) {
   const [link, setLink] = useState('')
   // Выход: по ссылке или через наш сервер ("main" или id узла).
   const [server, setServer] = useState('')
-  const nodes = useQuery({ queryKey: ['nodes'], queryFn: api.nodes.list, staleTime: 30_000 })
+  const nodes = useQuery({ queryKey: ['nodes'], queryFn: api.nodes.list, staleTime: 30_000, refetchInterval: 30_000 })
   const serverName = (id: string) => (id === 'main' ? t('servers.thisServer') : (nodes.data?.find((n) => String(n.id) === id)?.name ?? '#' + id))
   const [checks, setChecks] = useState<Record<string, { trace?: Trace; error?: string } | 'busy'>>({})
   const check = async (id: string) => {
@@ -941,12 +982,15 @@ function OutboundsCard({ s, edit }: CardProps) {
         <ul className="divide-y rounded-xl border">
           {s.outbounds.map((o, i) => {
             const st = o.id ? checks[o.id] : undefined
+            const node = nodes.data?.find((n) => String(n.id) === o.server)
             return (
               <li key={o.id || `new-${i}`} className="p-3">
                 <div className="flex flex-wrap items-center gap-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="text-sm font-medium">{o.name}</div>
+                  <div className="min-w-0 flex-[1_1_10rem]">
+                    <div className="text-sm font-medium wrap-anywhere">{o.name}</div>
                     <div className="truncate font-mono text-xs text-muted-foreground">{o.server ? t('routing.outsViaServer', { name: serverName(o.server) }) : o.summary || t('routing.outsUnsaved')}</div>
+                    {node && !node.online && <p className="mt-1 text-xs text-warning">{t('routing.nodeOffline')}</p>}
+                    {o.server === 'main' && <p className="mt-1 text-xs text-muted-foreground">{t('routing.mainCheck')}</p>}
                   </div>
                   {o.id && (
                     <Button variant="ghost" size="sm" disabled={st === 'busy'} onClick={() => check(o.id)}>
@@ -965,7 +1009,7 @@ function OutboundsCard({ s, edit }: CardProps) {
                   </Button>
                 </div>
                 {st && st !== 'busy' && (
-                  <p className={'mt-1.5 text-xs ' + (st.trace ? 'text-muted-foreground' : 'text-destructive')}>
+                  <p className={'mt-1.5 text-xs wrap-anywhere ' + (st.trace ? 'text-muted-foreground' : 'text-destructive')}>
                     {st.trace ? `${st.trace.ip} · ${st.trace.country} · ${st.trace.latencyMs} ms` : t('routing.checkFailedOut', { error: st.error ?? '' })}
                   </p>
                 )}
@@ -1010,7 +1054,12 @@ function OutboundsCard({ s, edit }: CardProps) {
           </Field>
           )}
           <div className="flex justify-end gap-2">
-            <Button variant="secondary" size="sm" onClick={() => setAdding(false)}>
+            <Button variant="secondary" size="sm" onClick={() => {
+              setName('')
+              setLink('')
+              setServer('')
+              setAdding(false)
+            }}>
               {t('common.cancel')}
             </Button>
             <Button
@@ -1058,12 +1107,13 @@ function ClientCard({ s, edit }: CardProps) {
   )
 }
 
-function HistoryCard({ onServer }: { onServer: (d: RoutingSettings) => void }) {
+function HistoryCard({ onServer, dirty }: { onServer: (d: RoutingSettings) => void; dirty: boolean }) {
   const { t, i18n } = useTranslation()
   const qc = useQueryClient()
   const q = useQuery({ queryKey: ['routing', 'history'], queryFn: api.routing.history })
   const [confirm, setConfirm] = useState<number | null>(null)
   const restore = useMutation({
+    mutationKey: ['routing-write'],
     mutationFn: (i: number) => api.routing.rollback(i),
     onSuccess: (d) => {
       onServer(d)
@@ -1074,7 +1124,11 @@ function HistoryCard({ onServer }: { onServer: (d: RoutingSettings) => void }) {
   const list = q.data ?? []
   return (
     <Section icon={<History className="h-5 w-5" />} title={t('routing.history')} hint={t('routing.historyHint')}>
-      {list.length === 0 ? (
+      {dirty && <p className="mb-3 text-sm text-muted-foreground">{t('routing.resolveDraft')}</p>}
+      {restore.isError && <p role="alert" className="mb-3 text-sm text-destructive">{restore.error.message}</p>}
+      {q.isPending ? <p>{t('common.loading')}</p> : q.isError ? (
+        <Button size="sm" variant="secondary" onClick={() => q.refetch()}>{t('common.retry')}</Button>
+      ) : list.length === 0 ? (
         <p className="text-sm text-muted-foreground">{t('routing.historyEmpty')}</p>
       ) : (
         <ul className="divide-y rounded-xl border">
@@ -1089,12 +1143,12 @@ function HistoryCard({ onServer }: { onServer: (d: RoutingSettings) => void }) {
                   <Button size="sm" variant="secondary" onClick={() => setConfirm(null)}>
                     {t('common.cancel')}
                   </Button>
-                  <Button size="sm" disabled={restore.isPending} onClick={() => restore.mutate(i)}>
+                  <Button size="sm" disabled={dirty || restore.isPending} onClick={() => restore.mutate(i)}>
                     {t('routing.historyRestore')}
                   </Button>
                 </div>
               ) : (
-                <Button size="sm" variant="ghost" onClick={() => setConfirm(i)}>
+                <Button size="sm" variant="ghost" disabled={dirty} onClick={() => setConfirm(i)}>
                   {t('routing.historyRestore')}
                 </Button>
               )}

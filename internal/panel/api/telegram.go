@@ -31,7 +31,12 @@ func toTelegramDTO(s service.TelegramSettings) telegramDTO {
 }
 
 func (s *server) getTelegram(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, toTelegramDTO(s.Telegram.Get(r.Context())))
+	st, err := s.Telegram.Load(r.Context())
+	if err != nil {
+		s.handleError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toTelegramDTO(st))
 }
 
 func (s *server) saveTelegram(w http.ResponseWriter, r *http.Request) {

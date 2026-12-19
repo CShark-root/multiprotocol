@@ -47,12 +47,12 @@ type client struct {
 
 func newClient(t *testing.T) *client {
 	t.Helper()
-	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "panel.db"))
+	dataDir := t.TempDir()
+	st, err := store.Open(context.Background(), filepath.Join(dataDir, "panel.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	dataDir := t.TempDir()
 	panelCfg, _, err := config.LoadOrCreate(dataDir)
 	if err != nil {
 		t.Fatal(err)
@@ -190,6 +190,30 @@ func TestInboundsAndSubscription(t *testing.T) {
 		}
 	}
 
+	userPath := "/api/users/" + itoa(int(u["id"].(float64)))
+	for _, state := range []struct {
+		enabled bool
+		expires string
+		code    int
+	}{
+		{false, "", 404}, {true, "2000-01-01T00:00:00Z", 404}, {true, "", 200},
+	} {
+		input := map[string]any{"name": "phone", "enabled": state.enabled}
+		if state.expires != "" {
+			input["expireAt"] = state.expires
+		}
+		c.expect(200, "PUT", userPath, input)
+		for _, format := range []string{"links", "singbox", "clash"} {
+			resp, err := http.Get(c.server + "/" + subPath + "/" + token + "?format=" + format)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != state.code || resp.Header.Get("Cache-Control") != "no-store" || (state.code == 404 && resp.Header.Get("Subscription-Userinfo") != "") {
+				t.Fatalf("format %s: got %d, want %d", format, resp.StatusCode, state.code)
+			}
+		}
+	}
 	c.expect(204, "DELETE", ibPath, nil)
 	if l := c.expect(200, "GET", "/api/users/"+itoa(int(u["id"].(float64)))+"/links", nil); len(l["links"].([]any)) != 1 {
 		t.Fatalf("the VLESS link must disappear with its inbound: %v", l)
@@ -266,6 +290,10 @@ func TestAuthAndUsersFlow(t *testing.T) {
 		t.Fatalf("expected disabled status: %v", upd)
 	}
 	past := c.expect(200, "PUT", path, map[string]any{"name": "phone", "expireAt": "2000-01-01T00:00:00Z"})
+	if past["status"] != "disabled" {
+		t.Fatal("omitting enabled must preserve the disabled state")
+	}
+	past = c.expect(200, "PUT", path+"/enabled", map[string]bool{"enabled": true})
 	if past["status"] != "expired" {
 		t.Fatalf("expected expired status: %v", past)
 	}
@@ -282,6 +310,78 @@ func TestAuthAndUsersFlow(t *testing.T) {
 	c.expect(401, "POST", "/api/auth/login", map[string]string{"username": "nobody", "password": "wrong-password"})
 	c.expect(200, "POST", "/api/auth/login", creds)
 	c.expect(200, "GET", "/api/system", nil)
+}
+
+func TestUserGroupIsolation(t *testing.T) {
+	c := newClient(t)
+	c.expect(200, "POST", "/api/auth/setup", map[string]string{"username": "admin", "password": "a-long-enough-password"})
+	const secret = "vpn://example-private-config-12345678"
+	for i := range 24 {
+		name := "group-" + itoa(i)
+		input := map[string]any{"name": name, "enabled": false, "trafficLimit": 100, "speedLimitMbps": 20, "quotaAction": "throttle", "throttledSpeedMbps": 3, "amneziaKey": secret}
+		u := c.expect(201, "POST", "/api/users", input)
+		path := "/api/users/" + itoa(int(u["id"].(float64)))
+		delete(input, "enabled")
+		input["note"] = "edited"
+		if got := c.expect(200, "PUT", path, input); got["enabled"] != false {
+			t.Fatal("implicit reactivation")
+		}
+		if i%2 == 0 {
+			c.expect(200, "PUT", path+"/enabled", map[string]bool{"enabled": true})
+		}
+		if err := c.store.AddTraffic(t.Context(), map[int64]int64{int64(u["id"].(float64)): 100}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if i%3 == 0 {
+			c.expect(200, "POST", path+"/reset-traffic", nil)
+		}
+	}
+	code, body := c.json("GET", "/api/users", nil)
+	var users []store.User
+	if code != 200 || json.Unmarshal(body, &users) != nil || len(users) != 24 {
+		t.Fatal("group listing")
+	}
+	for _, u := range users {
+		var i int
+		if _, err := fmt.Sscanf(u.Name, "group-%d", &i); err != nil {
+			t.Fatal(err)
+		}
+		if u.Enabled != (i%2 == 0) || (u.TrafficUsed == 0) != (i%3 == 0) || u.SpeedLimitMbps != 20 || u.ThrottledSpeedMbps != 3 || u.AmneziaKey != secret {
+			t.Fatalf("wrong state for %d", i)
+		}
+	}
+	if err := c.store.AddAudit(t.Context(), store.AuditEntry{TargetType: "user", Action: "user.update", Diff: map[string]string{"AmneziaKey": secret}}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	records, err := c.store.ListAudit(t.Context(), 0, 500)
+	if err != nil || len(records) < 24 {
+		t.Fatal("audit missing")
+	}
+	for _, r := range records {
+		if bytes.Contains(r.Diff, []byte(secret)) {
+			t.Fatal("credential in audit")
+		}
+	}
+}
+
+func TestUserExpiryRange(t *testing.T) {
+	c := newClient(t)
+	c.expect(200, "POST", "/api/auth/setup", map[string]string{"username": "admin", "password": "a-long-enough-password"})
+	u := c.expect(201, "POST", "/api/users", map[string]string{"name": "expiry", "expireAt": "9999-12-31T23:59:59Z"})
+	path := "/api/users/" + itoa(int(u["id"].(float64)))
+	c.expect(400, "POST", path+"/extend", map[string]int{"days": 1})
+	if c.expect(200, "GET", path, nil)["expireAt"] != u["expireAt"] {
+		t.Fatal("expiry changed")
+	}
+}
+
+func TestTestKitPreservesExistingUser(t *testing.T) {
+	c := newClient(t)
+	c.expect(200, "POST", "/api/auth/setup", map[string]string{"username": "admin", "password": "a-long-enough-password"})
+	u := c.expect(201, "POST", "/api/users", map[string]string{"name": "test-kit"})
+	c.expect(201, "POST", "/api/inbounds/test-kit", map[string]any{})
+	c.expect(200, "DELETE", "/api/inbounds/test-kit", nil)
+	c.expect(200, "GET", "/api/users/"+itoa(int(u["id"].(float64))), nil)
 }
 
 func TestTestKit(t *testing.T) {
@@ -417,9 +517,14 @@ func TestAccountSecurity(t *testing.T) {
 	// Two-factor authentication.
 	setup := c.expect(200, "POST", "/api/account/totp/setup", map[string]any{})
 	secret := setup["secret"].(string)
-	c.expect(403, "POST", "/api/account/totp/enable", map[string]string{"secret": secret, "code": "000000"})
+	c.expect(403, "POST", "/api/account/totp/enable", map[string]string{"secret": secret, "code": "invalid", "password": creds["password"]})
+	other.expect(200, "POST", "/api/auth/login", creds)
 	enableCode := totpNow(secret, 0)
-	c.expect(204, "POST", "/api/account/totp/enable", map[string]string{"secret": secret, "code": enableCode})
+	c.expect(403, "POST", "/api/account/totp/enable", map[string]string{"secret": secret, "code": enableCode})
+	c.expect(204, "POST", "/api/account/totp/enable", map[string]string{"secret": secret, "code": enableCode, "password": creds["password"]})
+	c.expect(409, "POST", "/api/account/totp/setup", map[string]any{})
+	other.expect(401, "GET", "/api/users", nil)
+	c.expect(409, "POST", "/api/account/totp/enable", map[string]string{"secret": secret, "code": totpNow(secret, 1), "password": creds["password"]})
 	if a := c.expect(200, "GET", "/api/account", nil); a["totpEnabled"] != true {
 		t.Fatalf("account: %v", a)
 	}
@@ -663,17 +768,36 @@ func TestTrafficMinutesForDay(t *testing.T) {
 	if err := json.Unmarshal(body, &rows); err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 1440 {
-		t.Fatalf("got %d points, want 1440", len(rows))
-	}
 	first := time.Date(at.Year(), at.Month(), at.Day(), 0, 0, 0, 0, time.Local)
-	if rows[0].Minute != first.Unix() || rows[1439].Minute != first.Add(24*time.Hour-time.Minute).Unix() {
-		t.Fatalf("wrong day bounds: %d..%d", rows[0].Minute, rows[1439].Minute)
+	end := first.AddDate(0, 0, 1)
+	if want := int(end.Sub(first) / time.Minute); len(rows) != want {
+		t.Fatalf("got %d points, want %d", len(rows), want)
 	}
-	point := rows[12*60+34]
+	if rows[0].Minute != first.Unix() || rows[len(rows)-1].Minute != end.Add(-time.Minute).Unix() {
+		t.Fatalf("wrong day bounds: %d..%d", rows[0].Minute, rows[len(rows)-1].Minute)
+	}
+	point := rows[at.Sub(first)/time.Minute]
 	if point.Up != 20 || point.Down != 100 {
 		t.Fatalf("wrong selected-day traffic: %+v", point)
 	}
 	c.expect(400, "GET", path+"x", nil)
 	c.expect(400, "GET", fmt.Sprintf("/api/users/%d/traffic/minutes?day=%s", id, time.Now().AddDate(0, 0, 1).Format(time.DateOnly)), nil)
+}
+
+func TestSetUserEnabled(t *testing.T) {
+	c := newClient(t)
+	c.expect(200, "POST", "/api/auth/setup", map[string]string{"username": "admin", "password": "a-long-enough-password"})
+	u := c.expect(201, "POST", "/api/users", map[string]any{"name": "phone"})
+	path := "/api/users/" + itoa(int(u["id"].(float64)))
+	c.expect(200, "PUT", path, map[string]any{"name": "phone", "note": "renewed", "trafficLimit": 123456})
+	path += "/enabled"
+	for _, enabled := range []bool{false, false, true} {
+		got := c.expect(200, "PUT", path, map[string]bool{"enabled": enabled})
+		if got["enabled"] != enabled || got["note"] != "renewed" || got["trafficLimit"] != float64(123456) {
+			t.Fatal("unexpected user state after changing enabled")
+		}
+	}
+	c.expect(400, "PUT", path, map[string]any{})
+	c.expect(400, "PUT", path, map[string]any{"enabled": nil})
+	c.expect(404, "PUT", "/api/users/9999/enabled", map[string]bool{"enabled": true})
 }

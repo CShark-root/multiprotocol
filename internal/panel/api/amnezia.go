@@ -1,13 +1,13 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
 	"time"
 
 	"panel/internal/amnezia"
-	"panel/internal/panel/service"
 	"panel/internal/panel/store"
 )
 
@@ -97,24 +97,26 @@ func (s *server) addAmneziaClient(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	admin := adminFrom(r.Context()).ID
-	s.Store.AddAudit(r.Context(), store.AuditEntry{AdminID: admin, Action: "amnezia.client_add", TargetType: "amnezia", TargetID: in.Container,
-		Diff: map[string]any{"name": in.Name, "ip": nc.IP, "key": nc.Key}}, time.Now())
-	saved := false
+	// Finish or remove the newly created peer even if the browser disconnects.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+	defer cancel()
 	if user != nil {
-		// Привязка: срок и лимит трафика пользователя действуют и на этого клиента.
-		if err := s.Store.LinkAmnezia(r.Context(), in.Container, nc.Key, user.ID); err != nil {
-			s.Logger.Warn("link amnezia client", "err", err)
+		if err := s.Store.SaveAmneziaClient(ctx, in.Container, nc.Key, user.ID, nc.VPNKey, time.Now()); err != nil {
+			cleanup, stop := context.WithTimeout(context.Background(), 15*time.Second)
+			defer stop()
+			if removeErr := s.Amnezia.RemoveClient(cleanup, amnezia.KeyParams{Container: in.Container, Key: nc.Key}); removeErr != nil {
+				s.Logger.Error("rollback unlinked Amnezia peer", "container", in.Container, "key", nc.Key, "err", removeErr)
+				writeError(w, 502, "helper", "Не удалось привязать и удалить нового клиента. Проверьте список клиентов Amnezia.")
+				return
+			}
+			s.handleError(w, r, err)
+			return
 		}
 		s.trigger()
-		in2 := service.UserInput{
-			Name: user.Name, Note: user.Note, Enabled: user.Enabled, TrafficLimit: user.TrafficLimit, ResetPeriod: user.ResetPeriod,
-			ExpireAt: user.ExpireAt, AmneziaKey: nc.VPNKey, SubHidden: user.SubHidden,
-		}
-		if _, err := s.Users.Update(r.Context(), admin, user.ID, in2); err == nil {
-			saved = true
-		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"key": nc.Key, "ip": nc.IP, "config": nc.Config, "vpnKey": nc.VPNKey, "version": nc.Version, "savedToUser": saved})
+	s.Store.AddAudit(ctx, store.AuditEntry{AdminID: admin, Action: "amnezia.client_add", TargetType: "amnezia", TargetID: in.Container,
+		Diff: map[string]any{"name": in.Name, "ip": nc.IP, "key": nc.Key}}, time.Now())
+	writeJSON(w, http.StatusOK, map[string]any{"key": nc.Key, "ip": nc.IP, "config": nc.Config, "vpnKey": nc.VPNKey, "version": nc.Version, "savedToUser": user != nil})
 }
 
 func (s *server) changeAmneziaClient(action string) http.HandlerFunc {

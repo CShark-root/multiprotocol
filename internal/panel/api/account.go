@@ -53,6 +53,10 @@ func (s *server) changePassword(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) totpSetup(w http.ResponseWriter, r *http.Request) {
+	if adminFrom(r.Context()).TOTPSecret != "" {
+		s.handleError(w, r, store.ErrConflict)
+		return
+	}
 	secret := auth.NewTOTPSecret()
 	writeJSON(w, http.StatusOK, map[string]string{
 		"secret": secret,
@@ -62,13 +66,19 @@ func (s *server) totpSetup(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) totpEnable(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Secret string `json:"secret"`
-		Code   string `json:"code"`
+		Password string `json:"password"`
+		Secret   string `json:"secret"`
+		Code     string `json:"code"`
 	}
 	if !decodeJSON(w, r, &in) {
 		return
 	}
-	if err := s.Auth.EnableTOTP(r.Context(), adminFrom(r.Context()), in.Secret, in.Code); err != nil {
+	admin := adminFrom(r.Context())
+	if err := s.Auth.ConfirmPassword(admin, in.Password); err != nil {
+		s.authError(w, r, err)
+		return
+	}
+	if err := s.Auth.EnableTOTP(r.Context(), admin, in.Secret, in.Code, s.currentToken(r)); err != nil {
 		s.authError(w, r, err)
 		return
 	}
@@ -84,7 +94,7 @@ func (s *server) totpDisable(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &in) {
 		return
 	}
-	if err := s.Auth.DisableTOTP(r.Context(), adminFrom(r.Context()), in.Password, in.Code); err != nil {
+	if err := s.Auth.DisableTOTP(r.Context(), adminFrom(r.Context()), in.Password, in.Code, s.currentToken(r)); err != nil {
 		s.authError(w, r, err)
 		return
 	}

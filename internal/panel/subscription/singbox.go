@@ -1,7 +1,9 @@
 package subscription
 
 import (
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"net"
 	"strconv"
 	"strings"
@@ -15,26 +17,26 @@ import (
 // one outbound per enabled inbound and an "auto" url-test group, so the
 // client switches to whatever protocol currently works.
 //
-// Skipped: XHTTP (sing-box does not implement it) and, for now, all Reality
-// inbounds. Причина известна: Xray 26.9.8+ требует в рукопожатии Reality ключ
-// X25519MLKEM768, а uTLS в sing-box 1.14 его не шлёт ни с одним отпечатком
-// (SagerNet/sing-box#4520). У Mihomo это включается опцией — см. mihomo.go. Reality users get the
-// share links / base64 subscription for Xray-based apps instead. Re-check
-// with newer versions and drop this when they interoperate again.
-const singboxRealityWorks = false
-
+// Xray REALITY requires a client with the SagerNet/sing-box#4520 fix.
 func SingBoxConfig(inbounds []store.Inbound, u store.User, host, client string) ([]byte, error) {
 	var outbounds []any
 	var tags []string
+	used := profileNames{"direct": true, "auto": true, "proxy": true, "tun-in": true}
 	for _, ib := range inbounds {
-		if !ib.Enabled {
+		if !ib.Enabled || !usable(ib) {
 			continue
 		}
 		obs := singboxOutbounds(ib, u, host)
 		if len(obs) == 0 {
 			continue
 		}
-		tags = append(tags, obs[0]["tag"].(string))
+		name := used.take(ib.Remark, len(obs) == 2)
+		obs[0]["tag"] = name
+		if len(obs) == 2 {
+			obs[1]["tag"] = name + " (shadowtls)"
+			obs[0]["detour"] = obs[1]["tag"]
+		}
+		tags = append(tags, name)
 		for _, o := range obs {
 			outbounds = append(outbounds, o)
 		}
@@ -45,7 +47,7 @@ func SingBoxConfig(inbounds []store.Inbound, u store.User, host, client string) 
 		map[string]any{"type": "urltest", "tag": "auto", "outbounds": tags, "interval": "3m", "tolerance": 100},
 	}
 	if len(tags) == 0 {
-		groups = []any{map[string]any{"type": "selector", "tag": "proxy", "outbounds": []string{"direct"}}}
+		return nil, ErrNoCompatibleInbound
 	}
 	cfg := map[string]any{
 		"log": map[string]any{"level": "warn"},
@@ -85,27 +87,43 @@ func singboxOutbounds(ib store.Inbound, u store.User, host string) []map[string]
 
 	reality := func() map[string]any {
 		r := s.Reality
+		fp := r.Fingerprint
+		if ib.Protocol != "vless-sb" {
+			// Chrome supplies the hybrid key share required by recent Xray.
+			fp = "chrome"
+		}
 		t := map[string]any{
 			"enabled": true, "server_name": r.ServerNames[0],
-			"utls":    map[string]any{"enabled": true, "fingerprint": r.Fingerprint},
+			"utls":    map[string]any{"enabled": true, "fingerprint": fp},
 			"reality": map[string]any{"enabled": true, "public_key": r.PublicKey, "short_id": r.ShortIDs[0]},
 		}
 		return t
 	}
-	// Self-signed certificates are accepted as is; the domain certificate is
-	// verified like any website's.
-	insecureTLS := func(sni string, alpn []string, trusted bool) map[string]any {
-		t := map[string]any{"enabled": true, "server_name": sni, "insecure": !trusted}
+	// Export only the public leaf, even if an imported PEM includes a key.
+	setTLS := func(sni string, alpn []string, trusted bool, certPEM string) bool {
+		t := map[string]any{"enabled": true, "server_name": sni}
+		if !trusted {
+			block, _ := pem.Decode([]byte(certPEM))
+			if block == nil || block.Type != "CERTIFICATE" {
+				return false
+			}
+			cert, err := x509.ParseCertificate(block.Bytes)
+			if err != nil || cert.VerifyHostname(sni) != nil {
+				return false
+			}
+			leaf := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
+			t["certificate"] = []string{string(leaf)}
+		}
 		if alpn != nil {
 			t["alpn"] = alpn
 		}
-		return t
+		o["tls"] = t
+		return true
 	}
 
 	switch ib.Protocol {
 	case "vless", "trojan", "vless-sb":
-		// Reality нового Xray sing-box не проходит, а Reality ядра sing-box (vless-sb) — да.
-		if ib.Protocol != "vless-sb" && !singboxRealityWorks || ib.Transport == "xhttp" || s.Reality == nil {
+		if (ib.Transport != "tcp" && ib.Transport != "grpc") || s.Reality == nil {
 			return nil
 		}
 		vless := ib.Protocol != "trojan"
@@ -132,21 +150,31 @@ func singboxOutbounds(ib store.Inbound, u store.User, host string) []map[string]
 		o["password"] = s.Shadowsocks.ServerPSK + ":" + compile.SSUserKey(u.UUID)
 	case "hysteria2":
 		o["type"], o["password"] = "hysteria2", u.UUID
-		o["tls"] = insecureTLS(s.Hysteria.SNI, nil, s.Hysteria.DomainCert)
+		if !setTLS(s.Hysteria.SNI, nil, s.Hysteria.DomainCert, s.Hysteria.CertPEM) {
+			return nil
+		}
 		if s.Hysteria.ObfsPassword != "" {
 			o["obfs"] = map[string]any{"type": "salamander", "password": s.Hysteria.ObfsPassword}
 		}
 		if s.Hysteria.HopPorts != "" {
 			o["server_ports"] = []string{strings.Replace(s.Hysteria.HopPorts, "-", ":", 1)}
-			o["hop_interval"] = strconv.Itoa(s.Hysteria.HopInterval) + "s"
+			interval := s.Hysteria.HopInterval
+			if interval <= 0 {
+				interval = 30
+			}
+			o["hop_interval"] = strconv.Itoa(interval) + "s"
 		}
 	case "tuic":
 		o["type"], o["uuid"], o["password"] = "tuic", u.UUID, u.UUID
 		o["congestion_control"], o["udp_relay_mode"] = "bbr", "native"
-		o["tls"] = insecureTLS(s.TLS.SNI, []string{"h3"}, s.TLS.DomainCert)
+		if !setTLS(s.TLS.SNI, []string{"h3"}, s.TLS.DomainCert, s.TLS.CertPEM) {
+			return nil
+		}
 	case "anytls":
 		o["type"], o["password"] = "anytls", u.UUID
-		o["tls"] = insecureTLS(s.TLS.SNI, nil, s.TLS.DomainCert)
+		if !setTLS(s.TLS.SNI, nil, s.TLS.DomainCert, s.TLS.CertPEM) {
+			return nil
+		}
 	case "shadowtls":
 		hsHost, _, _ := net.SplitHostPort(s.ShadowTLS.Handshake)
 		stls := map[string]any{

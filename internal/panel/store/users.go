@@ -31,6 +31,7 @@ type User struct {
 
 // UserFields are the admin-editable columns.
 type UserFields struct {
+	KeepEnabled        bool `json:"-"` // preserve the current value on update
 	Name               string
 	Note               string
 	Enabled            bool
@@ -40,7 +41,7 @@ type UserFields struct {
 	ThrottledSpeedMbps int
 	ResetPeriod        string
 	ExpireAt           *time.Time
-	AmneziaKey         string // vpn://... shared from the Amnezia app; shown only
+	AmneziaKey         string `json:"-"` // never include credentials in audit diffs
 	SubHidden          []int64
 }
 
@@ -54,6 +55,9 @@ func (u User) QuotaExceeded() bool {
 
 func (u User) EffectiveSpeedMbps() int {
 	if u.QuotaExceeded() && u.QuotaAction == "throttle" {
+		if u.SpeedLimitMbps > 0 {
+			return min(u.SpeedLimitMbps, u.ThrottledSpeedMbps)
+		}
 		return u.ThrottledSpeedMbps
 	}
 	return u.SpeedLimitMbps
@@ -121,35 +125,86 @@ func (s *Store) AddTraffic(ctx context.Context, byUser map[int64]int64, now time
 	return s.AddTrafficSample(ctx, amounts, now, false)
 }
 
+// QuotaReached coalesces committed quota crossings for the configuration loop.
+func (s *Store) QuotaReached() <-chan struct{} { return s.quotaReached }
+
+type trafficTx struct {
+	*sql.Tx
+	crossed bool
+}
+
+func (s *Store) inTrafficTx(ctx context.Context, write func(*trafficTx) error) error {
+	var batch trafficTx
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		batch.Tx = tx
+		return write(&batch)
+	})
+	if err == nil && batch.crossed {
+		select {
+		case s.quotaReached <- struct{}{}:
+		default:
+		}
+	}
+	return err
+}
+
 // AddTrafficSample records total traffic and, when enabled, its minute bucket.
 func (s *Store) AddTrafficSample(ctx context.Context, byUser map[int64]TrafficAmount, now time.Time, detailed bool) error {
+	return s.inTrafficTx(ctx, func(tx *trafficTx) error {
+		return addTrafficSample(ctx, tx, byUser, now, detailed)
+	})
+}
+
+func addTrafficSample(ctx context.Context, tx *trafficTx, byUser map[int64]TrafficAmount, now time.Time, detailed bool) error {
+	return recordTraffic(ctx, tx, byUser, now, detailed, false)
+}
+
+// Replayed samples still belong in history after a quota reset.
+func recordTraffic(ctx context.Context, tx *trafficTx, byUser map[int64]TrafficAmount, now time.Time, detailed, replay bool) error {
 	day := now.Local().Format(time.DateOnly)
 	minute := now.Truncate(time.Minute).Unix()
-	return s.inTx(ctx, func(tx *sql.Tx) error {
-		for id, amount := range byUser {
-			bytes := amount.Up + amount.Down
-			res, err := tx.ExecContext(ctx,
-				`UPDATE users SET traffic_used = traffic_used + ?, updated_at = ? WHERE id = ?`,
-				bytes, now.Unix(), id)
-			if err != nil {
-				return err
-			}
-			if n, _ := res.RowsAffected(); n == 0 {
-				continue // user deleted meanwhile
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO traffic_daily (user_id, day, bytes) VALUES (?, ?, ?)
+	for id, amount := range byUser {
+		bytes := amount.Up + amount.Down
+		var used, limit, lastReset int64
+		err := tx.QueryRowContext(ctx,
+			`UPDATE users SET traffic_used = traffic_used + CASE WHEN ? AND last_reset_at > ? THEN 0 ELSE ? END,
+updated_at = max(updated_at,?) WHERE id = ?
+RETURNING traffic_used, traffic_limit,last_reset_at`, replay, now.Unix(), bytes, now.Unix(), id).Scan(&used, &limit, &lastReset)
+		if err == sql.ErrNoRows {
+			continue // user deleted meanwhile
+		}
+		if err != nil {
+			return err
+		}
+		if (!replay || lastReset <= now.Unix()) && limit > 0 && used >= limit && used-bytes < limit {
+			tx.crossed = true
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO traffic_daily (user_id, day, bytes) VALUES (?, ?, ?)
 				ON CONFLICT (user_id, day) DO UPDATE SET bytes = bytes + excluded.bytes`, id, day, bytes); err != nil {
-				return err
-			}
-			if detailed {
-				if _, err := tx.ExecContext(ctx, `INSERT INTO traffic_minutes (user_id, minute, up, down) VALUES (?, ?, ?, ?)
+			return err
+		}
+		if detailed {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO traffic_minutes (user_id, minute, up, down) VALUES (?, ?, ?, ?)
 					ON CONFLICT (user_id, minute) DO UPDATE SET up = up + excluded.up, down = down + excluded.down`, id, minute, amount.Up, amount.Down); err != nil {
-					return err
-				}
+				return err
 			}
 		}
-		return nil
-	})
+	}
+	return nil
+}
+
+// RollTrafficPeriod retains samples already charged since local midnight.
+// The guard protects a manual reset or period edit made after ListUsers.
+func (s *Store) RollTrafficPeriod(ctx context.Context, u User, start, now time.Time) (int64, bool, error) {
+	var used int64
+	err := s.db.QueryRowContext(ctx, `UPDATE users SET traffic_used=(
+ SELECT coalesce(sum(bytes),0) FROM traffic_daily WHERE user_id=? AND day>=? AND day<=?
+ ),last_reset_at=?,updated_at=? WHERE id=? AND reset_period=? AND last_reset_at<? RETURNING traffic_used`,
+		u.ID, start.Local().Format(time.DateOnly), now.Local().Format(time.DateOnly), start.Unix(), now.Unix(), u.ID, u.ResetPeriod, start.Unix()).Scan(&used)
+	if err == sql.ErrNoRows {
+		return 0, false, nil
+	}
+	return used, err == nil, err
 }
 
 // ResetTraffic zeroes a user's counter (daily history stays).
@@ -163,6 +218,35 @@ func (s *Store) ResetTraffic(ctx context.Context, id int64, now time.Time) error
 		return ErrNotFound
 	}
 	return nil
+}
+
+// ExtendAccess serializes the read and update so concurrent renewals stack.
+func (s *Store) ExtendAccess(ctx context.Context, id int64, days int, now time.Time) (User, error) {
+	var u User
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		u, err = scanUser(s, tx.QueryRowContext(ctx, `SELECT `+userColumns+` FROM users WHERE id=?`, id))
+		if err != nil || u.ExpireAt == nil {
+			return notFound(err)
+		}
+		from := *u.ExpireAt
+		if from.Before(now) {
+			from = now
+		}
+		next := from.AddDate(0, 0, days).UTC().Truncate(time.Second)
+		if next.Year() > 9999 {
+			return ErrExpiryRange
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE users SET expire_at=?, updated_at=? WHERE id=?`, next.Unix(), now.Unix(), id); err != nil {
+			return err
+		}
+		u.ExpireAt, u.UpdatedAt = &next, fromUnix(now.Unix())
+		return nil
+	})
+	if err != nil {
+		return User{}, err
+	}
+	return u, nil
 }
 
 // SetExpire changes only the expiry of a user.
@@ -214,10 +298,10 @@ type MinuteTraffic struct {
 	Down   int64 `json:"down"`
 }
 
-// TrafficByMinute returns fine-grained user traffic starting at a Unix minute.
-func (s *Store) TrafficByMinute(ctx context.Context, userID int64, from int64) ([]MinuteTraffic, error) {
+// TrafficByMinute returns minute buckets in [from, end), in Unix seconds.
+func (s *Store) TrafficByMinute(ctx context.Context, userID, from, end int64) ([]MinuteTraffic, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT minute, up, down FROM traffic_minutes
-		WHERE user_id = ? AND minute >= ? ORDER BY minute`, userID, from)
+		WHERE user_id = ? AND minute >= ? AND minute < ? ORDER BY minute`, userID, from, end)
 	if err != nil {
 		return nil, err
 	}
@@ -258,22 +342,33 @@ func (s *Store) CreateUser(ctx context.Context, f UserFields, subToken, uuid str
 	if err != nil {
 		return User{}, err
 	}
-	res, err := s.db.ExecContext(ctx, `INSERT INTO users
-		(name, note, enabled, traffic_limit, speed_limit_mbps, quota_action, throttled_speed_mbps, reset_period, expire_at, sub_token, sub_token_hash, uuid, last_reset_at, created_at, updated_at, amnezia_key, sub_hidden)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	saved, err := scanUser(s, s.db.QueryRowContext(ctx, `INSERT INTO users
+		(id, name, note, enabled, traffic_limit, speed_limit_mbps, quota_action, throttled_speed_mbps, reset_period, expire_at, sub_token, sub_token_hash, uuid, last_reset_at, created_at, updated_at, amnezia_key, sub_hidden)
+		VALUES ((SELECT max(highest, coalesce((SELECT max(id) FROM users), 0)) + 1 FROM deleted_ids WHERE entity='users'),
+			?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING `+userColumns,
 		f.Name, f.Note, f.Enabled, f.TrafficLimit, f.SpeedLimitMbps, f.QuotaAction, f.ThrottledSpeedMbps, f.ResetPeriod, unixOrNull(f.ExpireAt), encryptedToken, s.cipher.tokenHash(subToken), encryptedUUID,
-		now.Unix(), now.Unix(), now.Unix(), amneziaKey, idList(f.SubHidden))
+		now.Unix(), now.Unix(), now.Unix(), amneziaKey, idList(f.SubHidden)))
 	if isUniqueViolation(err) {
 		return User{}, ErrConflict
 	}
-	if err != nil {
-		return User{}, err
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return User{}, err
-	}
-	return s.GetUser(ctx, id)
+	return saved, notFound(err)
+}
+
+// Single-field Telegram actions must not overwrite edits made in the web UI.
+func (s *Store) SetUserEnabled(ctx context.Context, id int64, enabled bool, now time.Time) (User, error) {
+	u, err := scanUser(s, s.db.QueryRowContext(ctx, `UPDATE users SET enabled=?,updated_at=? WHERE id=? RETURNING `+userColumns, enabled, now.Unix(), id))
+	return u, notFound(err)
+}
+
+func (s *Store) ToggleUser(ctx context.Context, id int64, now time.Time) (bool, error) {
+	var enabled bool
+	err := s.db.QueryRowContext(ctx, `UPDATE users SET enabled=NOT enabled,updated_at=? WHERE id=? RETURNING enabled`, now.Unix(), id).Scan(&enabled)
+	return enabled, notFound(err)
+}
+
+func (s *Store) SetUserTrafficLimit(ctx context.Context, id, limit int64, now time.Time) error {
+	var saved int64
+	return notFound(s.db.QueryRowContext(ctx, `UPDATE users SET traffic_limit=?,updated_at=? WHERE id=? RETURNING id`, limit, now.Unix(), id).Scan(&saved))
 }
 
 func (s *Store) UpdateUser(ctx context.Context, id int64, f UserFields, now time.Time) (User, error) {
@@ -281,34 +376,31 @@ func (s *Store) UpdateUser(ctx context.Context, id int64, f UserFields, now time
 	if err != nil {
 		return User{}, err
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE users SET
-		name = ?, note = ?, enabled = ?, traffic_limit = ?, speed_limit_mbps = ?, quota_action = ?, throttled_speed_mbps = ?,
+	saved, err := scanUser(s, s.db.QueryRowContext(ctx, `UPDATE users SET
+		name = ?, note = ?, enabled = CASE WHEN ? THEN enabled ELSE ? END, traffic_limit = ?, speed_limit_mbps = ?, quota_action = ?, throttled_speed_mbps = ?,
 		reset_period = ?, expire_at = ?, amnezia_key = ?, sub_hidden = ?, updated_at = ?
-		WHERE id = ?`,
-		f.Name, f.Note, f.Enabled, f.TrafficLimit, f.SpeedLimitMbps, f.QuotaAction, f.ThrottledSpeedMbps, f.ResetPeriod, unixOrNull(f.ExpireAt), amneziaKey, idList(f.SubHidden), now.Unix(), id)
+		WHERE id = ? RETURNING `+userColumns,
+		f.Name, f.Note, f.KeepEnabled, f.Enabled, f.TrafficLimit, f.SpeedLimitMbps, f.QuotaAction, f.ThrottledSpeedMbps, f.ResetPeriod, unixOrNull(f.ExpireAt), amneziaKey, idList(f.SubHidden), now.Unix(), id))
 	if isUniqueViolation(err) {
 		return User{}, ErrConflict
 	}
-	if err != nil {
-		return User{}, err
-	}
-	if n, err := res.RowsAffected(); err != nil {
-		return User{}, err
-	} else if n == 0 {
-		return User{}, ErrNotFound
-	}
-	return s.GetUser(ctx, id)
+	return saved, notFound(err)
 }
 
 // DeleteUser removes a user. Their daily traffic moves into the server
-// total (user_id 0): ids can be reused, and a new user must not inherit it.
+// total (user_id 0) so the server history survives deletion.
 func (s *Store) DeleteUser(ctx context.Context, id int64) error {
+	return s.DeleteNamedUser(ctx, id, "")
+}
+
+// DeleteNamedUser optionally checks the expected name in the delete transaction.
+func (s *Store) DeleteNamedUser(ctx context.Context, id int64, expected string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, id)
+	res, err := tx.ExecContext(ctx, `DELETE FROM users WHERE id = ? AND (?='' OR name COLLATE BINARY=?)`, id, expected, expected)
 	if err != nil {
 		return err
 	}

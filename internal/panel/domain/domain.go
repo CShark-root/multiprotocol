@@ -10,6 +10,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
@@ -100,6 +101,9 @@ type Cert struct {
 
 // ParseCert reads a PEM pair and checks that it holds together.
 func ParseCert(certPEM, keyPEM []byte) (*Cert, error) {
+	if _, err := tls.X509KeyPair(certPEM, keyPEM); err != nil {
+		return nil, err
+	}
 	block, _ := pem.Decode(certPEM)
 	if block == nil {
 		return nil, errors.New("no certificate")

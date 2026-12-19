@@ -27,6 +27,28 @@ func TrafficSettingsOf(ctx context.Context, st *store.Store) TrafficSettings {
 
 func (s *Syncer) SetDetailedTraffic(enabled bool) { s.detailEnabled.Store(enabled) }
 
+// Config sync and partially successful polls can drain core counters between
+// timer ticks. Keep those bytes for the next measurement, separate from billing.
+func (s *Syncer) sampleRates(amounts map[int64]store.TrafficAmount, now time.Time, publish bool) {
+	if publish && len(s.ratePending) == 0 {
+		s.updateRates(amounts, now)
+		return
+	}
+	if s.ratePending == nil {
+		s.ratePending = make(map[int64]store.TrafficAmount, len(amounts))
+	}
+	for id, amount := range amounts {
+		total := s.ratePending[id]
+		total.Up += amount.Up
+		total.Down += amount.Down
+		s.ratePending[id] = total
+	}
+	if publish {
+		s.updateRates(s.ratePending, now)
+		s.ratePending = nil
+	}
+}
+
 func (s *Syncer) updateRates(amounts map[int64]store.TrafficAmount, now time.Time) {
 	s.rateMu.Lock()
 	defer s.rateMu.Unlock()
@@ -42,22 +64,23 @@ func (s *Syncer) updateRates(amounts map[int64]store.TrafficAmount, now time.Tim
 	s.rates = rates
 }
 
-func (s *Syncer) mergeRates(remote map[int64]UserRate) {
-	s.rateMu.Lock()
-	defer s.rateMu.Unlock()
-	for id, rate := range remote {
-		total := s.rates[id]
-		total.UpBps += rate.UpBps
-		total.DownBps += rate.DownBps
-		s.rates[id] = total
-	}
-}
-
 func (s *Syncer) Rates() map[int64]UserRate {
 	s.rateMu.RLock()
-	defer s.rateMu.RUnlock()
-	if s.now != nil && !s.lastRateAt.IsZero() && s.now().Sub(s.lastRateAt) > 15*time.Second {
-		return map[int64]UserRate{}
+	var rates map[int64]UserRate
+	if s.now == nil || s.lastRateAt.IsZero() || s.now().Sub(s.lastRateAt) <= 15*time.Second {
+		rates = maps.Clone(s.rates)
 	}
-	return maps.Clone(s.rates)
+	s.rateMu.RUnlock()
+	if rates == nil {
+		rates = make(map[int64]UserRate)
+	}
+	if s.nodes != nil {
+		for id, rate := range s.nodes.Rates() {
+			total := rates[id]
+			total.UpBps += rate.UpBps
+			total.DownBps += rate.DownBps
+			rates[id] = total
+		}
+	}
+	return rates
 }

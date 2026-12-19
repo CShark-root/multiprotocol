@@ -66,8 +66,7 @@ type Domains struct {
 	now    func() time.Time
 
 	mu       sync.Mutex // one issuance at a time
-	cert     atomic.Pointer[domain.Cert]
-	tlsCert  atomic.Pointer[tls.Certificate]
+	cert     atomic.Pointer[domainPair]
 	progress atomic.Value // string
 }
 
@@ -82,14 +81,26 @@ func NewDomains(st *store.Store, events *Events, dataDir string, log *slog.Logge
 func (d *Domains) OnCert(fn func(ctx context.Context, c *domain.Cert)) { d.onCert = fn }
 
 func (d *Domains) loadFromDisk() {
+	if err := recoverDomainKey(d.dir); err != nil {
+		d.log.Warn("recover domain key", "err", err)
+	}
 	certPEM, err1 := os.ReadFile(filepath.Join(d.dir, "cert.pem"))
 	keyPEM, err2 := os.ReadFile(filepath.Join(d.dir, "key.pem"))
 	if err1 != nil || err2 != nil {
 		return
 	}
-	if c, err := domain.ParseCert(certPEM, keyPEM); err == nil {
+	settings, err := d.Get(context.Background())
+	if err != nil || settings.Name == "" {
+		return
+	}
+	if c, err := domain.ParseCert(certPEM, keyPEM); err == nil && strings.EqualFold(c.Domain, settings.Domain()) {
 		d.setCert(c)
 	}
+}
+
+type domainPair struct {
+	info *domain.Cert
+	pair tls.Certificate
 }
 
 func (d *Domains) setCert(c *domain.Cert) {
@@ -98,29 +109,45 @@ func (d *Domains) setCert(c *domain.Cert) {
 		d.log.Warn("domain certificate unusable", "err", err)
 		return
 	}
-	d.cert.Store(c)
-	d.tlsCert.Store(&pair)
+	d.cert.Store(&domainPair{info: c, pair: pair})
 }
 
 // Cert returns the current certificate, or nil.
-func (d *Domains) Cert() *domain.Cert { return d.cert.Load() }
+func (d *Domains) Cert() *domain.Cert {
+	if c := d.cert.Load(); c != nil {
+		return c.info
+	}
+	return nil
+}
+
+func (d *Domains) activePair(sni string) *domainPair {
+	c := d.cert.Load()
+	if c == nil || sni == "" || !strings.EqualFold(c.info.Domain, sni) {
+		return nil
+	}
+	now := d.now()
+	leaf := c.pair.Leaf
+	if leaf == nil || now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
+		return nil
+	}
+	return c
+}
 
 // CertFor returns the certificate when it covers sni, for inbounds whose
 // server name is the panel's domain.
 func (d *Domains) CertFor(sni string) *domain.Cert {
-	c := d.cert.Load()
-	if c == nil || !strings.EqualFold(c.Domain, sni) || d.now().After(c.NotAfter) {
-		return nil
+	if c := d.activePair(sni); c != nil {
+		return c.info
 	}
-	return c
+	return nil
 }
 
 // GetCertificate picks the domain certificate when the client asked for the
 // domain, and the fallback (self-signed) one otherwise, e.g. for an IP.
 func (d *Domains) GetCertificate(fallback tls.Certificate) func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	return func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
-		if c := d.cert.Load(); c != nil && h.ServerName != "" && strings.EqualFold(h.ServerName, c.Domain) {
-			return d.tlsCert.Load(), nil
+		if c := d.activePair(h.ServerName); c != nil {
+			return &c.pair, nil
 		}
 		return &fallback, nil
 	}
@@ -142,6 +169,10 @@ func (d *Domains) Status(ctx context.Context) DomainStatus {
 // Save stores the settings. An empty token keeps the saved one; changing the
 // name or the IP updates the DNS record right away.
 func (d *Domains) Save(ctx context.Context, adminID int64, in DomainSettings) (DomainSettings, error) {
+	if !d.mu.TryLock() {
+		return DomainSettings{}, store.ErrConflict
+	}
+	defer d.mu.Unlock()
 	cur, err := d.Get(ctx)
 	if err != nil {
 		return cur, err
@@ -172,6 +203,13 @@ func (d *Domains) Save(ctx context.Context, adminID int64, in DomainSettings) (D
 	if err := d.store.SetSetting(ctx, domainKey, in); err != nil {
 		return cur, err
 	}
+	if cur.Name != in.Name {
+		d.cert.Store(nil)
+		d.store.SetSetting(ctx, domainStatusKey, DomainStatus{})
+		if d.onCert != nil {
+			d.onCert(ctx, nil)
+		}
+	}
 	writeAudit(ctx, d.store, d.now(), adminID, "domain.update", "domain", 0, map[string]any{"name": in.Domain(), "ipMode": in.IPMode, "staging": in.Staging})
 	d.updateIP(ctx, in)
 	return in, nil
@@ -179,7 +217,9 @@ func (d *Domains) Save(ctx context.Context, adminID int64, in DomainSettings) (D
 
 // Delete forgets the domain and its certificate.
 func (d *Domains) Delete(ctx context.Context, adminID int64) error {
-	d.mu.Lock()
+	if !d.mu.TryLock() {
+		return store.ErrConflict
+	}
 	defer d.mu.Unlock()
 	if err := d.store.SetSetting(ctx, domainKey, DomainSettings{IPMode: "auto"}); err != nil {
 		return err
@@ -187,8 +227,8 @@ func (d *Domains) Delete(ctx context.Context, adminID int64) error {
 	d.store.SetSetting(ctx, domainStatusKey, DomainStatus{})
 	os.Remove(filepath.Join(d.dir, "cert.pem"))
 	os.Remove(filepath.Join(d.dir, "key.pem"))
+	os.Remove(filepath.Join(d.dir, "key.pending"))
 	d.cert.Store(nil)
-	d.tlsCert.Store(nil)
 	writeAudit(ctx, d.store, d.now(), adminID, "domain.delete", "domain", 0, nil)
 	if d.onCert != nil {
 		d.onCert(ctx, nil)
@@ -229,16 +269,16 @@ func (d *Domains) Issue(ctx context.Context, adminID int64) (*domain.Cert, error
 	st := d.Status(ctx)
 	st.LastAttempt = d.now().UTC()
 	c, err := domain.Issue(ctx, d.dir, s.Staging, s.Name, s.Token, func(p string) { d.progress.Store(p) })
+	if err == nil && !strings.EqualFold(c.Domain, s.Domain()) {
+		err = errors.New("certificate does not match the requested domain")
+	}
+	if err == nil {
+		err = saveDomainPair(d.dir, c)
+	}
 	if err != nil {
 		st.LastError, st.Progress = err.Error(), ""
 		d.store.SetSetting(ctx, domainStatusKey, st)
 		d.events.Add(ctx, EventCertFailed, "warning", 0, "", map[string]any{"domain": s.Domain(), "error": err.Error()})
-		return nil, err
-	}
-	if err := writeFileAtomic(filepath.Join(d.dir, "key.pem"), c.KeyPEM, 0o600); err != nil {
-		return nil, err
-	}
-	if err := writeFileAtomic(filepath.Join(d.dir, "cert.pem"), c.CertPEM, 0o600); err != nil {
 		return nil, err
 	}
 	d.setCert(c)
@@ -273,7 +313,7 @@ func (d *Domains) Run(ctx context.Context) {
 		if err := d.updateIP(ctx, s); err != nil {
 			d.log.Warn("duckdns update", "err", err)
 		}
-		c := d.cert.Load()
+		c := d.Cert()
 		if c != nil && c.Domain == s.Domain() && c.NotAfter.Sub(d.now()) > renewBefore {
 			continue
 		}
@@ -288,6 +328,44 @@ func (d *Domains) Run(ctx context.Context) {
 	}
 }
 
+// Keep the old key until the new certificate is in place. If interrupted
+// between renames, the certificate identifies which key belongs to it.
+func saveDomainPair(dir string, c *domain.Cert) error {
+	if err := recoverDomainKey(dir); err != nil {
+		return err
+	}
+	pending := filepath.Join(dir, "key.pending")
+	if err := writeFileAtomic(pending, c.KeyPEM, 0600); err != nil {
+		return err
+	}
+	if err := writeFileAtomic(filepath.Join(dir, "cert.pem"), c.CertPEM, 0600); err != nil {
+		return errors.Join(err, os.Remove(pending))
+	}
+	return os.Rename(pending, filepath.Join(dir, "key.pem"))
+}
+
+func recoverDomainKey(dir string) error {
+	pending := filepath.Join(dir, "key.pending")
+	key, err := os.ReadFile(pending)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	cert, err := os.ReadFile(filepath.Join(dir, "cert.pem"))
+	if errors.Is(err, os.ErrNotExist) {
+		return os.Remove(pending)
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := tls.X509KeyPair(cert, key); err != nil {
+		return os.Remove(pending)
+	}
+	return os.Rename(pending, filepath.Join(dir, "key.pem"))
+}
+
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
@@ -296,5 +374,6 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	if err := os.WriteFile(tmp, data, perm); err != nil {
 		return err
 	}
+	defer os.Remove(tmp)
 	return os.Rename(tmp, path)
 }

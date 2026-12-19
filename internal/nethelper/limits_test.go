@@ -1,13 +1,32 @@
 package nethelper
 
 import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
 
-func TestSpeedLimitBatch(t *testing.T) {
-	if got := speedLimitBatch("enp0s3"); got != "qdisc del dev enp0s3 ingress\nqdisc del dev enp0s3 root\nqdisc add dev enp0s3 root fq\n" {
-		t.Fatalf("cleanup: %q", got)
+func TestLimitStateFirstEmptyAndRetry(t *testing.T) {
+	calls := 0
+	state := limitState{apply: func(_ context.Context, l []SpeedLimit) error {
+		calls++
+		if calls == 1 {
+			return errors.New("temporary error")
+		}
+		return nil
+	}}
+	for _, want := range []int{502, 204, 204} {
+		w := httptest.NewRecorder()
+		state.handle(slog.Default(), w, httptest.NewRequest("PUT", "/limits", strings.NewReader("[]")))
+		if w.Code != want {
+			t.Fatalf("status %d, want %d", w.Code, want)
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("expected failed cleanup and retry, got %d calls", calls)
 	}
 }
 
@@ -20,22 +39,6 @@ func TestSpeedLimitRuleset(t *testing.T) {
 	}
 	if rules := speedLimitRuleset(nil); strings.Contains(rules, "chain") {
 		t.Fatalf("cleanup leaves chains: %s", rules)
-	}
-}
-
-func TestMissingQdiscOutput(t *testing.T) {
-	for _, out := range []string{
-		"",
-		"Error: Invalid handle.\nCommand failed -:1",
-		"Error: No such file or directory.\nCommand failed -:2",
-		"Error: Cannot find specified qdisc on specified device.\nCommand failed -:1\nError: Cannot delete qdisc with handle of zero.\nCommand failed -:2",
-	} {
-		if !missingQdiscOutput(out) {
-			t.Errorf("must tolerate %q", out)
-		}
-	}
-	if missingQdiscOutput("Error: Operation not permitted.") {
-		t.Fatal("real tc errors must not be hidden")
 	}
 }
 

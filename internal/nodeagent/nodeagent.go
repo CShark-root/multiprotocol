@@ -7,6 +7,7 @@ package nodeagent
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -29,6 +30,7 @@ import (
 	"time"
 
 	"panel/internal/agent"
+	"panel/internal/agent/core"
 	"panel/internal/nethelper"
 	"panel/internal/nodeproto"
 	"panel/internal/panel/service"
@@ -122,8 +124,9 @@ func httpClient(c Config) (*http.Client, error) {
 		},
 	}
 	return &http.Client{
-		Timeout:   time.Duration(nodeproto.MaxWait+20) * time.Second,
-		Transport: &http.Transport{TLSClientConfig: tlsCfg, ForceAttemptHTTP2: true, IdleConnTimeout: 90 * time.Second},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Timeout:       time.Duration(nodeproto.MaxWait+20) * time.Second,
+		Transport:     &http.Transport{TLSClientConfig: tlsCfg, ForceAttemptHTTP2: true, IdleConnTimeout: 90 * time.Second},
 	}, nil
 }
 
@@ -131,13 +134,16 @@ type Agent struct {
 	dataDir string
 	cfg     Config
 	agent   *agent.Agent
+	speeds  service.SpeedSetter
+	limits  []nethelper.SpeedLimit
 	client  *http.Client
 	log     *slog.Logger
 
-	applied  string
-	applyErr string
-	pending  []agent.TrafficDelta
-	files    map[string]string // что панель велела держать (путь → sha256)
+	commandAck string
+	geoVersion uint64
+	applied    string
+	applyErr   string
+	files      map[string]string // что панель велела держать (путь → sha256)
 
 	sumMu sync.Mutex
 	sums  map[string]cachedSum // кэш sha256 гео-файлов: не перечитывать десятки мегабайт каждый цикл sync
@@ -156,7 +162,11 @@ func New(dataDir string, cfg Config, cores *agent.Agent, log *slog.Logger) (*Age
 	if err != nil {
 		return nil, err
 	}
-	return &Agent{dataDir: dataDir, cfg: cfg, agent: cores, client: cl, log: log, files: map[string]string{}, sums: map[string]cachedSum{}}, nil
+	a := &Agent{dataDir: dataDir, cfg: cfg, agent: cores, client: cl, log: log, files: map[string]string{}, sums: map[string]cachedSum{}}
+	if runtime.GOOS == "linux" {
+		a.speeds = nethelper.NewClient(nethelper.Socket)
+	}
+	return a, nil
 }
 
 // PickXrayAPI выбирает свободный порт для API Xray и запоминает его.
@@ -176,19 +186,54 @@ func PickXrayAPI(dataDir string, cfg *Config) error {
 // Run ходит к панели, пока не отменят ctx.
 func (a *Agent) Run(ctx context.Context) {
 	fresh := true
+	var batch trafficBatch
+	persisted := a.load("traffic", &batch)
+	if !persisted || batch.ID == "" || len(batch.Traffic) == 0 {
+		persisted = false
+		batch = trafficBatch{}
+	}
+	var receipt string
+	if a.load("ack", &receipt) {
+		a.commandAck = receipt
+	}
+	tryOffline := true
 	backoff := 5 * time.Second
 	for ctx.Err() == nil {
-		if d, err := a.agent.Traffic(ctx); err == nil || len(d) > 0 {
-			a.pending = append(a.pending, d...)
+		// Retry the same batch. New deltas stay in the adapters until acknowledgement.
+		if len(batch.Traffic) == 0 {
+			var err error
+			batch.Traffic, err = a.agent.Traffic(ctx)
+			if err != nil && ctx.Err() == nil {
+				a.log.Warn("collect node traffic", "err", err)
+			}
+			if len(batch.Traffic) > 0 {
+				batch.ID = rand.Text()
+			}
+		}
+		if batch.ID != "" && !persisted {
+			if err := a.save("traffic", batch); err != nil {
+				a.log.Warn("save pending traffic", "err", err)
+			} else {
+				persisted = true
+			}
 		}
 		online, _ := a.agent.Online(ctx)
 		req := nodeproto.SyncRequest{
-			AgentVersion: version.Version, Health: a.agent.Health(ctx), Traffic: a.pending, Online: online,
+			AgentVersion: version.Version, Health: a.agent.Health(ctx), Online: online,
+			Traffic: batch.Traffic, TrafficID: batch.ID, CommandReceipts: true, CommandAck: a.commandAck,
 			XrayAPI: a.cfg.XrayAPI, Applied: a.applied, ApplyError: a.applyErr, Files: a.localSums(), Fresh: fresh,
 		}
 		resp, err := a.sync(ctx, req)
 		if err != nil {
 			a.log.Warn("sync with panel", "err", err)
+			var networkErr *url.Error
+			if tryOffline && ctx.Err() == nil && errors.As(err, &networkErr) {
+				a.offline(ctx)
+			}
+			tryOffline = false
+			if errors.Is(err, errUnknownNode) {
+				a.forget("config")
+			}
 			select {
 			case <-ctx.Done():
 				return
@@ -198,10 +243,24 @@ func (a *Agent) Run(ctx context.Context) {
 			continue
 		}
 		backoff, fresh = 5*time.Second, false
-		a.pending = nil
+		tryOffline = false
+		if persisted {
+			a.forget("traffic")
+		}
+		batch, persisted = trafficBatch{}, false
 		a.handle(ctx, resp)
+		a.remember(resp)
+		if a.applyErr != "" {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(5 * time.Second):
+			}
+		}
 	}
 }
+
+var errUnknownNode = errors.New("панель не узнала узел: токен заменён или узел удалён")
 
 func (a *Agent) sync(ctx context.Context, req nodeproto.SyncRequest) (nodeproto.SyncResponse, error) {
 	var resp nodeproto.SyncResponse
@@ -218,7 +277,7 @@ func (a *Agent) sync(ctx context.Context, req nodeproto.SyncRequest) (nodeproto.
 	}
 	defer res.Body.Close()
 	if res.StatusCode == http.StatusNotFound {
-		return resp, errors.New("панель не узнала узел: токен заменён или узел удалён")
+		return resp, errUnknownNode
 	}
 	if res.StatusCode != http.StatusOK {
 		return resp, fmt.Errorf("панель ответила %s", res.Status)
@@ -229,44 +288,78 @@ func (a *Agent) sync(ctx context.Context, req nodeproto.SyncRequest) (nodeproto.
 func (a *Agent) handle(ctx context.Context, resp nodeproto.SyncResponse) {
 	// Сначала файлы: конфиг Xray и Hysteria может ссылаться на новые гео-базы.
 	filesChanged := false
+	var fileErr error
 	if resp.Files != nil {
 		a.files = resp.Files
 		for rel, sum := range resp.Files {
-			if fileSHA(a.abs(rel)) == sum {
+			if safeRel(rel) && a.cachedFileSum(a.abs(rel)) == sum {
 				continue
 			}
 			if err := a.download(ctx, rel, sum); err != nil {
+				fileErr = errors.Join(fileErr, fmt.Errorf("%s: %w", rel, err))
 				a.log.Warn("download from panel", "file", rel, "err", err)
 				continue
 			}
 			filesChanged = true
 		}
 	}
+	if filesChanged && resp.Configs != nil {
+		a.geoVersion++
+	}
 	if resp.Configs != nil {
-		err := a.agent.Apply(ctx, agent.NodeState{Configs: resp.Configs})
-		if runtime.GOOS == "linux" {
-			err = errors.Join(err, nethelper.NewClient(nethelper.Socket).SetSpeedLimits(ctx, resp.Limits))
-		}
-		a.applied, a.applyErr = resp.Hash, ""
+		err := a.agent.Apply(core.WithGeoVersion(ctx, a.geoVersion), agent.NodeState{Configs: resp.Configs})
+		a.limits = resp.Limits
+		a.applied, a.applyErr = "", ""
 		if err != nil {
 			a.applyErr = err.Error()
 			a.log.Warn("apply config", "err", err)
 		} else {
-			a.log.Info("config applied", "hash", resp.Hash)
+			a.applied = resp.Hash
 		}
 	} else if filesChanged {
-		a.agent.RestartCores() // те же конфиги, новые гео-базы
+		if err := a.agent.RestartCores(); err != nil {
+			a.applied, a.applyErr = "", err.Error()
+		}
+	}
+	// The network helper can restart independently of the cores. Re-send
+	// the desired limits on each successful poll, including an empty list.
+	if a.speeds != nil && (resp.Configs != nil || a.applied != "") {
+		if err := a.speeds.SetSpeedLimits(ctx, a.limits); err != nil && ctx.Err() == nil && !(errors.Is(err, nethelper.ErrNoHelper) && len(a.limits) == 0) {
+			a.applied, a.applyErr = "", err.Error()
+			a.log.Warn("apply speed limits", "err", err)
+		}
+	}
+	if fileErr != nil {
+		// Retry missing files with backoff while allowing independent cores to update.
+		a.applied, a.applyErr = "", fileErr.Error()
+	}
+	if resp.Configs != nil && a.applied != "" {
+		a.log.Info("config applied", "hash", a.applied)
+	}
+	if resp.CommandID != "" && resp.CommandID == a.commandAck {
+		return
 	}
 	for _, c := range resp.Commands {
+		var err error
 		switch c {
 		case nodeproto.CmdRestartCores:
 			a.log.Info("restart cores by panel request")
-			a.agent.RestartCores()
+			err = a.agent.RestartCores()
 		case nodeproto.CmdUpdateAgent:
 			a.log.Info("update agent by panel request")
-			if err := service.RequestUpdate(a.dataDir, false); err != nil {
-				a.applyErr = err.Error()
-				a.log.Warn("update agent", "err", err)
+			err = service.RequestUpdate(a.dataDir, false)
+		default:
+			err = fmt.Errorf("unknown command %q", c)
+		}
+		if err != nil {
+			a.applyErr = err.Error()
+			a.log.Warn("node command", "command", c, "err", err)
+			return
+		}
+		if resp.CommandID != "" {
+			a.commandAck = resp.CommandID
+			if err := a.save("ack", a.commandAck); err != nil {
+				a.log.Warn("save node receipt", "err", err)
 			}
 		}
 	}
@@ -356,7 +449,14 @@ func (a *Agent) download(ctx context.Context, rel, want string) error {
 		os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, dst)
+	if err := os.Rename(tmp, dst); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	a.sumMu.Lock()
+	delete(a.sums, dst)
+	a.sumMu.Unlock()
+	return nil
 }
 
 func fileSHA(p string) string {

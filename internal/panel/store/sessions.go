@@ -14,10 +14,17 @@ type Session struct {
 	UserAgent string
 }
 
-func (s *Store) CreateSession(ctx context.Context, sess Session) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO sessions
-		(token_hash, admin_id, created_at, expires_at, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?)`,
-		sess.TokenHash, sess.AdminID, sess.CreatedAt.Unix(), sess.ExpiresAt.Unix(), sess.IP, sess.UserAgent)
+func (s *Store) CreateSession(ctx context.Context, sess Session, authVersion int64) error {
+	res, err := s.db.ExecContext(ctx, `INSERT INTO sessions
+		(token_hash, admin_id, created_at, expires_at, ip, user_agent) SELECT ?, ?, ?, ?, ?, ? FROM admins WHERE id=? AND auth_version=?`,
+		sess.TokenHash, sess.AdminID, sess.CreatedAt.Unix(), sess.ExpiresAt.Unix(), sess.IP, sess.UserAgent, sess.AdminID, authVersion)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n != 1 {
+		return ErrConflict
+	}
 	return err
 }
 
@@ -66,6 +73,12 @@ func (s *Store) DeleteOtherSessions(ctx context.Context, adminID int64, keepHash
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+// Never revive browser sessions or replay old maintenance commands on restore.
+func (s *Store) ClearRestoredRuntime(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, "DELETE FROM sessions; DELETE FROM node_commands; UPDATE local_traffic_state SET generation=hex(randomblob(16)),receipt=''")
+	return err
 }
 
 // DeleteSessionOf removes one of the admin's sessions by its hash.

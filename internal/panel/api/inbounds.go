@@ -81,7 +81,7 @@ func toInboundDTO(ib store.Inbound) inboundDTO {
 	spec, _ := service.Spec(ib.Protocol)
 	d := inboundDTO{
 		ID: ib.ID, Remark: ib.Remark, Protocol: ib.Protocol, Transport: ib.Transport, Security: ib.Security,
-		Network: strings.Join(spec.Networks, "+"), Core: spec.Core, Apps: service.ClientApps(ib.Protocol), TestKit: ib.TestKit,
+		Network: strings.Join(spec.Networks, "+"), Core: spec.Core, Apps: service.ClientApps(ib.Protocol, ib.Transport), TestKit: ib.TestKit,
 		Port: ib.Port, Address: ib.Address, Enabled: ib.Enabled, CreatedAt: ib.CreatedAt, NodeID: ib.NodeID,
 	}
 	if r := ib.Settings.Reality; r != nil {
@@ -260,12 +260,8 @@ func (s *server) deleteTestKit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) suggestInbound(w http.ResponseWriter, r *http.Request) {
-	networks := service.Networks(r.URL.Query().Get("protocol"))
-	if networks == nil {
-		networks = []string{"tcp"}
-	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"port":         s.Inbounds.SuggestPort(r.Context(), networks...),
+		"port":         s.Inbounds.SuggestProtocolPort(r.Context(), r.URL.Query().Get("protocol")),
 		"targets":      realityTargets,
 		"masquerades":  masqueradeSites,
 		"fingerprints": service.Fingerprints,

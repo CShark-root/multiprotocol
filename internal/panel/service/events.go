@@ -28,8 +28,7 @@ type Events struct {
 	listeners []func(store.Event)
 }
 
-// Listen registers fn for every new event (Telegram notifications). It runs
-// in its own goroutine, so a slow listener never delays the action.
+// Listen registers a nonblocking enqueue callback before services start.
 func (e *Events) Listen(fn func(store.Event)) { e.listeners = append(e.listeners, fn) }
 
 func NewEvents(st *store.Store) *Events { return &Events{store: st, now: time.Now} }
@@ -43,7 +42,7 @@ func (e *Events) Add(ctx context.Context, typ, severity string, userID int64, me
 	ev := store.Event{TS: e.now(), Type: typ, Severity: severity, UserID: userID, Message: message, Data: data}
 	err := e.store.AddEvent(ctx, ev)
 	for _, fn := range e.listeners {
-		go fn(ev)
+		fn(ev)
 	}
 	if err != nil {
 		slog.Warn("event write failed", "type", typ, "err", err)

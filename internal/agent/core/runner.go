@@ -5,7 +5,6 @@
 package core
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -36,10 +35,12 @@ type Spec struct {
 type Runner struct {
 	spec Spec
 
-	mu      sync.Mutex
-	proc    *process
-	current []byte // config the running process uses
-	lastErr string
+	mu         sync.Mutex
+	proc       *process
+	current    []byte // config the running process uses
+	geoVersion uint64
+	retrying   chan struct{}
+	lastErr    string
 }
 
 type process struct {
@@ -67,18 +68,30 @@ func (r *Runner) LastError() string {
 	return r.lastErr
 }
 
+type geoVersionKey struct{}
+
+// WithGeoVersion identifies changes to files loaded only at process start.
+func WithGeoVersion(ctx context.Context, version uint64) context.Context {
+	return context.WithValue(ctx, geoVersionKey{}, version)
+}
+
 // Apply makes the core run cfg; nil stops it. On failure the previous
 // working config stays active and LastError explains what happened.
 func (r *Runner) Apply(ctx context.Context, cfg []byte) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	if cfg == nil {
 		r.stopLocked()
 		r.current, r.lastErr = nil, ""
 		return nil
 	}
-	if r.proc != nil && bytes.Equal(cfg, r.current) {
+	version, _ := ctx.Value(geoVersionKey{}).(uint64)
+	if r.proc != nil && bytes.Equal(cfg, r.current) && version == r.geoVersion {
+		r.lastErr = ""
 		return nil
 	}
 	if !r.Installed() {
@@ -96,13 +109,20 @@ func (r *Runner) Apply(ctx context.Context, cfg []byte) error {
 	if err := os.WriteFile(next, cfg, 0o600); err != nil {
 		return err
 	}
+	defer os.Remove(next)
 	if r.spec.TestArgs != nil {
 		if out, err := r.Run(ctx, 20*time.Second, expand(r.spec.TestArgs, next)...); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			r.lastErr = "config rejected: " + Tail(out, err)
 			return errors.New(r.lastErr)
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	hadLive := fileExists(live)
 	if hadLive {
 		if err := os.Rename(live, prev); err != nil {
@@ -110,13 +130,20 @@ func (r *Runner) Apply(ctx context.Context, cfg []byte) error {
 		}
 	}
 	if err := os.Rename(next, live); err != nil {
+		if hadLive {
+			if restore := os.Rename(prev, live); restore != nil {
+				return errors.Join(err, fmt.Errorf("restore previous config: %w", restore))
+			}
+		}
 		return err
 	}
 
+	wasActive := r.current != nil
 	r.stopLocked()
 	startErr := r.startLocked(live)
 	if startErr == nil {
-		r.current, r.lastErr = cfg, ""
+		r.geoVersion = version
+		r.current, r.lastErr = bytes.Clone(cfg), ""
 		r.spec.Log.Info("config applied")
 		return nil
 	}
@@ -124,45 +151,45 @@ func (r *Runner) Apply(ctx context.Context, cfg []byte) error {
 	// The new config did not keep the core up (port in use, bad cert...).
 	// Put the previous one back.
 	r.current = nil
+	r.lastErr = r.spec.Name + " failed to start with the new config: " + startErr.Error()
 	if hadLive {
-		os.Rename(prev, live)
-		if err := r.startLocked(live); err == nil {
+		if err := os.Rename(prev, live); err != nil {
+			r.lastErr += "; restore failed: " + err.Error()
+		} else if !wasActive {
+			r.lastErr += "; previous config left stopped"
+		} else if err := r.startLocked(live); err != nil {
+			r.lastErr += "; previous config failed to start: " + err.Error()
 			r.current, _ = os.ReadFile(live)
+			r.scheduleRetryLocked(live)
+		} else {
+			r.current, _ = os.ReadFile(live)
+			r.lastErr += "; previous config restored"
 		}
 	}
-	r.lastErr = r.spec.Name + " failed to start with the new config, previous config restored: " + startErr.Error()
 	return errors.New(r.lastErr)
 }
 
 func (r *Runner) startLocked(configPath string) error {
 	cmd := exec.Command(r.spec.Bin, expand(r.spec.Args, configPath)...)
 	cmd.Env = append(os.Environ(), r.spec.Env...)
-	out, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	cmd.Stderr = cmd.Stdout
+	// os/exec drains both streams before Wait returns. Bound the wait if
+	// a descendant keeps an inherited pipe open after the core exits.
+	out := &processLog{log: r.spec.Log}
+	cmd.Stdout, cmd.Stderr = out, out
+	cmd.WaitDelay = 2 * time.Second
 	if err := cmd.Start(); err != nil {
 		return err
 	}
 	p := &process{cmd: cmd, done: make(chan struct{})}
-	var last lineRing
-	go func() {
-		sc := bufio.NewScanner(out)
-		for sc.Scan() {
-			line := sc.Text()
-			last.add(line)
-			r.spec.Log.Info(line)
-		}
-	}()
 	go func() {
 		p.err = cmd.Wait()
+		out.flush()
 		close(p.done)
 	}()
 
 	select {
 	case <-p.done:
-		return fmt.Errorf("exited immediately (%v): %s", p.err, last.String())
+		return fmt.Errorf("exited immediately (%v): %s", p.err, out.last.String())
 	case <-time.After(1500 * time.Millisecond):
 	}
 	r.proc = p
@@ -181,23 +208,47 @@ func (r *Runner) watch(p *process, configPath string) {
 	r.proc = nil
 	r.lastErr = fmt.Sprintf("%s exited unexpectedly: %v", r.spec.Name, p.err)
 	r.spec.Log.Error(r.lastErr)
+	r.scheduleRetryLocked(configPath)
+}
+
+func (r *Runner) scheduleRetryLocked(configPath string) {
+	if r.current == nil || r.retrying != nil {
+		return
+	}
+	cancel := make(chan struct{})
+	r.retrying = cancel
 	go func() {
-		time.Sleep(5 * time.Second)
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		if r.proc == nil && r.current != nil {
+		for delay := 5 * time.Second; ; delay = min(2*delay, time.Minute) {
+			select {
+			case <-cancel:
+				return
+			case <-time.After(delay):
+			}
+			r.mu.Lock()
+			if r.retrying != cancel {
+				r.mu.Unlock()
+				return
+			}
 			if err := r.startLocked(configPath); err != nil {
 				r.lastErr = "restart failed: " + err.Error()
 				r.spec.Log.Error(r.lastErr)
-			} else {
-				r.lastErr = ""
-				r.spec.Log.Info("restarted")
+				r.mu.Unlock()
+				continue
 			}
+			r.retrying = nil
+			r.lastErr = ""
+			r.spec.Log.Info("restarted")
+			r.mu.Unlock()
+			return
 		}
 	}()
 }
 
 func (r *Runner) stopLocked() {
+	if r.retrying != nil {
+		close(r.retrying)
+		r.retrying = nil
+	}
 	p := r.proc
 	if p == nil {
 		return
@@ -226,6 +277,7 @@ func (r *Runner) Run(ctx context.Context, timeout time.Duration, args ...string)
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, r.spec.Bin, args...)
+	cmd.WaitDelay = 2 * time.Second
 	cmd.Env = append(os.Environ(), r.spec.Env...)
 	return cmd.CombinedOutput()
 }
@@ -255,6 +307,49 @@ func fileExists(p string) bool {
 	return err == nil
 }
 
+// Keep draining even when a core emits a very long line. os/exec serializes
+// writes because stdout and stderr share the same comparable writer.
+type processLog struct {
+	log       *slog.Logger
+	last      lineRing
+	line      []byte
+	truncated bool
+}
+
+const maxLogLine = 64 << 10
+
+func (l *processLog) Write(p []byte) (int, error) {
+	n := len(p)
+	for len(p) > 0 {
+		part, rest, complete := bytes.Cut(p, []byte{'\n'})
+		take := min(len(part), maxLogLine-len(l.line))
+		l.line = append(l.line, part[:take]...)
+		l.truncated = l.truncated || take < len(part)
+		if complete {
+			l.emit()
+		}
+		p = rest
+	}
+	return n, nil
+}
+
+func (l *processLog) flush() {
+	if len(l.line) > 0 {
+		l.emit()
+	}
+}
+
+func (l *processLog) emit() {
+	line := strings.TrimSuffix(string(l.line), "\r")
+	if l.truncated {
+		line = strings.ToValidUTF8(line, "�") + "…"
+	}
+	l.last.add(line)
+	l.log.Info(line)
+	l.line = l.line[:0]
+	l.truncated = false
+}
+
 // lineRing keeps the last few output lines to explain a failed start.
 type lineRing struct {
 	mu    sync.Mutex
@@ -281,15 +376,16 @@ func (l *lineRing) String() string {
 func (r *Runner) Restart() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.proc == nil {
+	if r.proc == nil && r.current == nil {
 		return nil
 	}
 	r.stopLocked()
 	if err := r.startLocked(filepath.Join(r.spec.Dir, r.spec.Config)); err != nil {
-		r.current = nil
+		r.scheduleRetryLocked(filepath.Join(r.spec.Dir, r.spec.Config))
 		r.lastErr = r.spec.Name + " failed to restart: " + err.Error()
 		return errors.New(r.lastErr)
 	}
+	r.lastErr = ""
 	r.spec.Log.Info("restarted")
 	return nil
 }

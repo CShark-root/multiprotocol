@@ -13,8 +13,9 @@ applyTheme(getTheme())
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => applyTheme(getTheme()))
 
 onUnauthorized(() => {
+  queryClient.clear()
   queryClient.setQueryData<AuthState>(authStateQuery.queryKey, { setupRequired: false, authenticated: false })
-  router.navigate({ to: '/login' })
+  router.navigate({ to: '/login', replace: true })
 })
 
 createRoot(document.getElementById('root')!).render(

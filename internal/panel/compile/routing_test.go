@@ -327,8 +327,13 @@ func TestCustomOutbound(t *testing.T) {
 			t.Errorf("xray: missing %s", want)
 		}
 	}
+	if !slices.ContainsFunc(rt.Rules, func(r routing.Final) bool {
+		return slices.Contains(r.Match, "domain:gone.example") && r.Outbound == routing.Block
+	}) {
+		t.Error("deleted exit must block")
+	}
 	if strings.Contains(string(x), "out_gone") {
-		t.Error("a rule naming a deleted exit must go direct")
+		t.Error("deleted exit still referenced")
 	}
 	hy, _ := Hysteria([]store.Inbound{hyInbound()}, nil, rt)
 	if !strings.Contains(string(hy), `"name": "out_ab12"`) || !strings.Contains(string(hy), "out_ab12(suffix:example.com)") {
@@ -342,5 +347,65 @@ func TestCustomOutbound(t *testing.T) {
 	s.Rules = []routing.Rule{{ID: "r", Enabled: true, Match: []string{"x.com"}, Outbound: "out:nope"}}
 	if _, err := routing.Normalize(s, func(int64) bool { return true }); err == nil {
 		t.Error("accepted a rule to an unknown exit")
+	}
+}
+func TestUnavailableCascade(t *testing.T) {
+	rt := Routing{Final: "out:nl", Rules: []routing.Final{{Outbound: "out:nl", Match: []string{"domain:example.org"}}}, Exits: []routing.CustomOutbound{{ID: "nl", Server: "5", Cascade: &routing.Cascade{Port: 31000}}}}
+	local := rt.ForServer("main", "", func(string) string { return "" })
+	if local.Final != routing.Block || local.Rules[0].Outbound != routing.Block || rt.Rules[0].Outbound != "out:nl" {
+		t.Fatal(local)
+	}
+	acl, _, _ := hysteriaRouting(local)
+	if !slices.Equal(acl["inline"].([]string), []string{"reject(suffix:example.org)", "reject(all)"}) {
+		t.Fatal(acl)
+	}
+	sb, err := SingBox([]store.Inbound{sbInbound()}, []store.User{{ID: 7, UUID: "u"}}, local)
+	if err != nil || strings.Count(string(sb), `"action": "reject"`) < 2 || strings.Contains(string(sb), "block-u7") {
+		t.Fatal(err, string(sb))
+	}
+}
+func TestCustomDNSAcrossCores(t *testing.T) {
+	d := routing.DNSSettings{Upstream: "custom", Custom: "https://[2001:db8::1]:8443/dns-query"}
+	x, _ := json.Marshal(xrayDNS(d))
+	if !strings.Contains(string(x), d.Custom) {
+		t.Fatal(string(x))
+	}
+	m, _ := singboxDNS(d)
+	if m["server"] != "2001:db8::1" || m["server_port"] != 8443 || m["domain_resolver"] != nil {
+		t.Fatal(m)
+	}
+	_, _, res := hysteriaRouting(Routing{DNS: d})
+	h := res["https"].(map[string]any)
+	if h["addr"] != "[2001:db8::1]:8443" || h["sni"] != "2001:db8::1" {
+		t.Fatal(h)
+	}
+	d.Custom = "https://dns.example:9443/query"
+	cfg, _ := singboxDNSConfig(Routing{DNS: d})
+	servers := cfg["servers"].([]any)
+	if len(servers) != 2 || servers[0].(map[string]any)["domain_resolver"] != "dns-bootstrap" || servers[1].(map[string]any)["tag"] != "dns-bootstrap" {
+		t.Fatal(cfg)
+	}
+}
+func TestCascadeTerminatesAfterGlobalBlocks(t *testing.T) {
+	rt := Routing{Final: routing.Direct, Cascades: []routing.CustomOutbound{{ID: "nl", Cascade: &routing.Cascade{Port: 31000}}}, Rules: []routing.Final{{Outbound: routing.Block, Match: []string{"10.0.0.0/8"}}, {Outbound: routing.IPv4, Ports: "443"}}}
+	cfg, err := Xray(nil, nil, "127.0.0.1:1", rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Routing struct {
+			Rules []struct {
+				InboundTag  []string
+				OutboundTag string
+			}
+			DomainStrategy string
+		}
+	}
+	if err := json.Unmarshal(cfg, &doc); err != nil {
+		t.Fatal(err)
+	}
+	rules := doc.Routing.Rules
+	if len(rules) < 4 || rules[0].OutboundTag != routing.Block || rules[1].OutboundTag != routing.Direct || !slices.Equal(rules[0].InboundTag, []string{"cascade_nl"}) || !slices.Equal(rules[1].InboundTag, rules[0].InboundTag) || doc.Routing.DomainStrategy != "IPOnDemand" {
+		t.Fatal(doc)
 	}
 }

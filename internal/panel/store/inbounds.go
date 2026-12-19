@@ -28,14 +28,15 @@ type Inbound struct {
 // InboundSettings is stored as JSON; only the fields for the inbound's
 // transport are set.
 type InboundSettings struct {
-	Reality     *RealitySettings     `json:"reality,omitempty"`
-	XHTTP       *XHTTPSettings       `json:"xhttp,omitempty"`
-	GRPC        *GRPCSettings        `json:"grpc,omitempty"`
-	WS          *WSSettings          `json:"ws,omitempty"`
-	Hysteria    *HysteriaSettings    `json:"hysteria,omitempty"`
-	TLS         *TLSSettings         `json:"tls,omitempty"`         // self-signed cert: TUIC, AnyTLS
-	Shadowsocks *ShadowsocksSettings `json:"shadowsocks,omitempty"` // Shadowsocks-2022, also inside ShadowTLS
-	ShadowTLS   *ShadowTLSSettings   `json:"shadowtls,omitempty"`
+	WireGuardSeed string               `json:"wireguardSeed,omitempty"`
+	Reality       *RealitySettings     `json:"reality,omitempty"`
+	XHTTP         *XHTTPSettings       `json:"xhttp,omitempty"`
+	GRPC          *GRPCSettings        `json:"grpc,omitempty"`
+	WS            *WSSettings          `json:"ws,omitempty"`
+	Hysteria      *HysteriaSettings    `json:"hysteria,omitempty"`
+	TLS           *TLSSettings         `json:"tls,omitempty"`         // self-signed cert: TUIC, AnyTLS
+	Shadowsocks   *ShadowsocksSettings `json:"shadowsocks,omitempty"` // Shadowsocks-2022, also inside ShadowTLS
+	ShadowTLS     *ShadowTLSSettings   `json:"shadowtls,omitempty"`
 
 	// Expert, Xray inbounds only; nil = Xray defaults.
 	Sniffing *SniffingSettings `json:"sniffing,omitempty"`
@@ -197,19 +198,13 @@ func (s *Store) CreateInbound(ctx context.Context, f InboundFields, now time.Tim
 	if err != nil {
 		return Inbound{}, err
 	}
-	res, err := s.db.ExecContext(ctx, `INSERT INTO inbounds
-		(remark, protocol, transport, security, port, address, settings_json, enabled, test_kit, created_at, updated_at, node_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	saved, err := scanInbound(s, s.db.QueryRowContext(ctx, `INSERT INTO inbounds
+		(id, remark, protocol, transport, security, port, address, settings_json, enabled, test_kit, created_at, updated_at, node_id)
+		VALUES ((SELECT max(highest, coalesce((SELECT max(id) FROM inbounds), 0)) + 1 FROM deleted_ids WHERE entity='inbounds'),
+			?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING `+inboundColumns,
 		f.Remark, f.Protocol, f.Transport, f.Security, f.Port, f.Address, encrypted, f.Enabled, f.TestKit,
-		now.Unix(), now.Unix(), f.NodeID)
-	if err != nil {
-		return Inbound{}, err
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return Inbound{}, err
-	}
-	return s.GetInbound(ctx, id)
+		now.Unix(), now.Unix(), f.NodeID))
+	return saved, notFound(err)
 }
 
 func (s *Store) UpdateInbound(ctx context.Context, id int64, f InboundFields, now time.Time) (Inbound, error) {
@@ -221,20 +216,12 @@ func (s *Store) UpdateInbound(ctx context.Context, id int64, f InboundFields, no
 	if err != nil {
 		return Inbound{}, err
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE inbounds SET
+	saved, err := scanInbound(s, s.db.QueryRowContext(ctx, `UPDATE inbounds SET
 		remark = ?, protocol = ?, transport = ?, security = ?, port = ?, address = ?, settings_json = ?,
-		enabled = ?, updated_at = ?, node_id = ? WHERE id = ?`,
+		enabled = ?, updated_at = ?, node_id = ? WHERE id = ? RETURNING `+inboundColumns,
 		f.Remark, f.Protocol, f.Transport, f.Security, f.Port, f.Address, encrypted, f.Enabled,
-		now.Unix(), f.NodeID, id)
-	if err != nil {
-		return Inbound{}, err
-	}
-	if n, err := res.RowsAffected(); err != nil {
-		return Inbound{}, err
-	} else if n == 0 {
-		return Inbound{}, ErrNotFound
-	}
-	return s.GetInbound(ctx, id)
+		now.Unix(), f.NodeID, id))
+	return saved, notFound(err)
 }
 
 func (s *Store) DeleteInbound(ctx context.Context, id int64) error {

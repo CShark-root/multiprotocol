@@ -4,6 +4,7 @@
 package api
 
 import (
+	"context"
 	"io/fs"
 	"log/slog"
 	"mime"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -26,6 +28,8 @@ import (
 )
 
 type Deps struct {
+	Stopping   <-chan struct{}
+	RunTask    func(func(context.Context))
 	BasePath   string // secret path segment, without slashes
 	Auth       *auth.Service
 	Users      *service.Users
@@ -60,9 +64,13 @@ type server struct {
 	loginLimiter *rateLimiter
 	onlineCache  *onlineCache
 	nodeLimiter  *rateLimiter
+	restoring    atomic.Bool
 }
 
 func New(d Deps) http.Handler {
+	if d.RunTask == nil {
+		d.RunTask = func(task func(context.Context)) { go task(context.Background()) }
+	}
 	if d.Logger == nil {
 		d.Logger = slog.Default()
 	}
@@ -87,6 +95,7 @@ func New(d Deps) http.Handler {
 			r.Get("/health", s.health)
 			r.Get("/auth/state", s.authState)
 			r.With(s.limitLogin).Post("/auth/setup", s.setup)
+			r.With(s.limitLogin).Post("/auth/migrate", s.migrate)
 			r.With(s.limitLogin).Post("/auth/login", s.login)
 			r.Post("/auth/logout", s.logout)
 
@@ -94,8 +103,10 @@ func New(d Deps) http.Handler {
 				r.Use(s.requireAdmin)
 				r.Get("/system", s.system)
 				r.Post("/system/restart-cores", s.restartCores)
-				r.Post("/system/reboot", s.rebootServer)
-				r.Post("/system/backup", s.downloadBackup)
+				r.With(s.limitLogin).Post("/system/reboot", s.rebootServer)
+				r.With(s.limitLogin).Post("/system/backup", s.downloadBackup)
+				r.Get("/system/restore", s.restoreStatus)
+				r.With(s.limitLogin).Post("/system/restore", s.restoreBackup)
 				r.Get("/system/update", s.updateStatus)
 				r.Post("/system/update", s.startUpdate)
 				r.Get("/system/cores-auto", s.coresAuto)
@@ -121,6 +132,7 @@ func New(d Deps) http.Handler {
 					r.Get("/{id}", s.getUser)
 					r.Get("/{id}/fetches", s.userFetches)
 					r.Put("/{id}", s.updateUser)
+					r.Put("/{id}/enabled", s.setUserEnabled)
 					r.Delete("/{id}", s.deleteUser)
 					r.Get("/{id}/links", s.userLinks)
 					r.Get("/{id}/traffic", s.userTraffic)
@@ -160,15 +172,15 @@ func New(d Deps) http.Handler {
 				})
 				r.Get("/stats/traffic", s.trafficStats)
 				r.Get("/account", s.account)
-				r.Post("/account/password", s.changePassword)
+				r.With(s.limitLogin).Post("/account/password", s.changePassword)
 				r.Post("/account/totp/setup", s.totpSetup)
-				r.Post("/account/totp/enable", s.totpEnable)
-				r.Post("/account/totp/disable", s.totpDisable)
+				r.With(s.limitLogin).Post("/account/totp/enable", s.totpEnable)
+				r.With(s.limitLogin).Post("/account/totp/disable", s.totpDisable)
 				r.Get("/account/sessions", s.listSessions)
 				r.Delete("/account/sessions/{id}", s.revokeSession)
 				r.Post("/account/sessions/revoke-others", s.revokeOtherSessions)
 				r.Get("/settings/panel", s.panelSettings)
-				r.Put("/settings/panel", s.savePanelSettings)
+				r.With(s.limitLogin).Put("/settings/panel", s.savePanelSettings)
 				r.Get("/settings/traffic", s.trafficSettings)
 				r.Put("/settings/traffic", s.saveTrafficSettings)
 				r.Post("/settings/restart", s.restartPanel)
@@ -231,7 +243,8 @@ func (s *server) checkWrites(next http.Handler) http.Handler {
 		case http.MethodGet, http.MethodHead, http.MethodOptions:
 		default:
 			mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-			if mt != "application/json" {
+			isRestore := r.Method == "POST" && (r.URL.Path == s.prefix+"/api/system/restore" || r.URL.Path == s.prefix+"/api/auth/migrate") && mt == "multipart/form-data" && r.Header.Get("X-Panel-Restore") == "1"
+			if mt != "application/json" && !isRestore {
 				writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type",
 					"requests that change data must be application/json")
 				return

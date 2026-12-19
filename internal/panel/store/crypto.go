@@ -143,34 +143,32 @@ func (s *Store) encryptExisting(ctx context.Context) (bool, error) {
 			}
 			changed = changed || ok
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT id, sub_token, sub_token_hash, uuid, COALESCE(amnezia_key, '') FROM users`)
+		// Filter in SQLite so normal restarts don't retain every user's secrets.
+		rows, err := tx.QueryContext(ctx, `SELECT id, sub_token, uuid, COALESCE(amnezia_key, '') FROM users
+			WHERE sub_token_hash IS NULL OR sub_token NOT GLOB ?1 OR uuid NOT GLOB ?1
+			OR (amnezia_key <> '' AND amnezia_key NOT GLOB ?1)`, encryptedPrefix+"*")
 		if err != nil {
 			return err
 		}
 		type userSecrets struct {
 			id      int64
 			token   string
-			hash    sql.NullString
 			uuid    string
 			amnezia string
 		}
 		var users []userSecrets
 		for rows.Next() {
 			var u userSecrets
-			if err := rows.Scan(&u.id, &u.token, &u.hash, &u.uuid, &u.amnezia); err != nil {
+			if err := rows.Scan(&u.id, &u.token, &u.uuid, &u.amnezia); err != nil {
 				rows.Close()
 				return err
 			}
 			users = append(users, u)
 		}
-		if err := rows.Close(); err != nil {
+		if err := errors.Join(rows.Close(), rows.Err()); err != nil {
 			return err
 		}
 		for _, u := range users {
-			if u.hash.Valid && strings.HasPrefix(u.token, encryptedPrefix) && strings.HasPrefix(u.uuid, encryptedPrefix) &&
-				(u.amnezia == "" || strings.HasPrefix(u.amnezia, encryptedPrefix)) {
-				continue
-			}
 			plainToken, err := s.cipher.decrypt("user subscription token", u.token)
 			if err != nil {
 				return err
@@ -210,7 +208,7 @@ func (s *Store) encryptExisting(ctx context.Context) (bool, error) {
 			}
 			admins = append(admins, a)
 		}
-		if err := rows.Close(); err != nil {
+		if err := errors.Join(rows.Close(), rows.Err()); err != nil {
 			return err
 		}
 		for _, a := range admins {
@@ -232,8 +230,8 @@ func (s *Store) encryptExisting(ctx context.Context) (bool, error) {
 }
 
 func encryptRows(ctx context.Context, tx *sql.Tx, c *secretCipher, table, idColumn, valueColumn, context string) (bool, error) {
-	query := fmt.Sprintf("SELECT %s, %s FROM %s", idColumn, valueColumn, table)
-	rows, err := tx.QueryContext(ctx, query)
+	query := fmt.Sprintf("SELECT %s, %s FROM %s WHERE %[2]s <> '' AND %[2]s NOT GLOB ?", idColumn, valueColumn, table)
+	rows, err := tx.QueryContext(ctx, query, encryptedPrefix+"*")
 	if err != nil {
 		return false, err
 	}
@@ -250,14 +248,11 @@ func encryptRows(ctx context.Context, tx *sql.Tx, c *secretCipher, table, idColu
 		}
 		values = append(values, r)
 	}
-	if err := rows.Close(); err != nil {
+	if err := errors.Join(rows.Close(), rows.Err()); err != nil {
 		return false, err
 	}
 	changed := false
 	for _, r := range values {
-		if r.value == "" || strings.HasPrefix(r.value, encryptedPrefix) {
-			continue
-		}
 		encrypted, err := c.encrypt(context, r.value)
 		if err != nil {
 			return false, err

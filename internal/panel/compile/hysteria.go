@@ -102,19 +102,9 @@ func hysteriaRouting(rt Routing) (acl map[string]any, outbounds []any, resolver 
 		if len(r.Users) > 0 || len(r.Protocols) > 0 {
 			continue
 		}
-		out := r.Outbound
+		out := rt.bridgeTarget(r.Outbound, warp)
 		if out == routing.Block {
 			out = "reject"
-		}
-		if out == routing.WARP && !warp {
-			out = routing.Direct
-		}
-		if strings.HasPrefix(out, routing.OutPrefix) {
-			if c := rt.custom(outTag(out)); c != nil && c.Bridge.Port > 0 {
-				out = c.Tag
-			} else {
-				out = routing.Direct
-			}
 		}
 		var addrs []string
 		domains, ips := split(r.Match)
@@ -150,8 +140,10 @@ func hysteriaRouting(rt Routing) (acl map[string]any, outbounds []any, resolver 
 			}
 		}
 	}
-	if rt.Final == routing.WARP && warp {
-		lines = append(lines, "warp(all)")
+	if final := rt.bridgeTarget(rt.Final, warp); final == routing.Block {
+		lines = append(lines, "reject(all)")
+	} else if final != "" && final != routing.Direct {
+		lines = append(lines, final+"(all)")
 	}
 	acl = map[string]any{"inline": lines}
 	if usesGeo && rt.GeoDir != "" {
@@ -160,11 +152,7 @@ func hysteriaRouting(rt Routing) (acl map[string]any, outbounds []any, resolver 
 	}
 	if srv, ok := rt.DNS.Server(); ok {
 		if srv.URL != "" {
-			addr := srv.Addr
-			if addr == "" {
-				addr = srv.Host + ":443"
-			}
-			resolver = map[string]any{"type": "https", "https": map[string]any{"addr": addr, "sni": strings.Split(srv.Host, ":")[0], "timeout": "5s"}}
+			resolver = map[string]any{"type": "https", "https": map[string]any{"addr": srv.Addr, "sni": srv.Host, "timeout": "5s"}}
 		} else {
 			resolver = map[string]any{"type": "udp", "udp": map[string]any{"addr": srv.Addr, "timeout": "5s"}}
 		}

@@ -133,14 +133,20 @@ export function DashboardPage() {
                   </li>
                 ))}
               </ul>
-              {system.data?.sync?.lastSync && (
-                <p className="mt-4 text-xs text-muted-foreground">
-                  {t('dashboard.lastSync', { time: new Date(system.data.sync.lastSync).toLocaleTimeString(lng) })}
-                </p>
-              )}
             </>
           ) : (
             <p className="mt-2 text-sm text-muted-foreground">{t('dashboard.coresEmpty')}</p>
+          )}
+          {system.data?.sync?.lastSync && (
+            <p className="mt-4 text-xs text-muted-foreground">
+              {t('dashboard.lastSync', { time: new Date(system.data.sync.lastSync).toLocaleTimeString(lng) })}
+            </p>
+          )}
+          {system.data?.sync?.lastError && (
+            <div role="alert" className="mt-3 rounded-xl bg-destructive/10 p-3 text-sm text-destructive">
+              <p className="font-medium">{t('dashboard.syncFailed')}</p>
+              <p className="mt-1 whitespace-pre-wrap wrap-anywhere text-xs">{system.data.sync.lastError}</p>
+            </div>
           )}
           <ServerActions hasAgent={Boolean(agent)} />
         </Card>

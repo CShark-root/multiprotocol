@@ -112,7 +112,32 @@ func (s *server) updateUser(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &in) {
 		return
 	}
-	u, err := s.Users.Update(r.Context(), adminFrom(r.Context()).ID, id, in.toInput())
+	input := in.toInput()
+	input.KeepEnabled = in.Enabled == nil
+	u, err := s.Users.Update(r.Context(), adminFrom(r.Context()).ID, id, input)
+	if err != nil {
+		s.handleError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.toUserDTO(u))
+}
+
+func (s *server) setUserEnabled(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	if in.Enabled == nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "enabled is required")
+		return
+	}
+	u, err := s.Users.SetEnabled(r.Context(), adminFrom(r.Context()).ID, id, *in.Enabled)
 	if err != nil {
 		s.handleError(w, r, err)
 		return

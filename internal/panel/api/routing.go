@@ -19,6 +19,7 @@ import (
 
 // warpDTO shows the device without its keys.
 type warpDTO struct {
+	Transport    string     `json:"transport"`
 	Mode         string     `json:"mode"`
 	Registered   bool       `json:"registered"`
 	WarpPlus     bool       `json:"warpPlus"`
@@ -81,9 +82,14 @@ func (s *server) toRoutingDTO(r *http.Request, st routing.Settings) routingDTO {
 		d.Rules[i] = ruleDTO{Rule: rule, Support: rule.Support()}
 	}
 	d.WARP.Mode = st.WARP.Mode
+	d.WARP.Transport = "wireguard"
 	if a := st.WARP.Account; a != nil {
 		at := a.RegisteredAt
 		d.WARP = warpDTO{Mode: st.WARP.Mode, Registered: true, WarpPlus: a.WarpPlus, Address4: a.Address4, Address6: a.Address6, Endpoint: a.Endpoint, RegisteredAt: &at}
+		d.WARP.Transport = "wireguard"
+		if a.Masque != "" {
+			d.WARP.Transport = "masque"
+		}
 	}
 	for _, sv := range routing.Services {
 		d.Services = append(d.Services, sv.Key)
@@ -149,7 +155,13 @@ func (s *server) upstreamError(w http.ResponseWriter, r *http.Request, err error
 }
 
 func (s *server) registerWarp(w http.ResponseWriter, r *http.Request) {
-	st, err := s.Routing.RegisterWarp(r.Context(), adminFrom(r.Context()).ID)
+	var in struct {
+		Transport string `json:"transport"`
+	}
+	if r.ContentLength != 0 && !decodeJSON(w, r, &in) {
+		return
+	}
+	st, err := s.Routing.RegisterWarp(r.Context(), adminFrom(r.Context()).ID, in.Transport)
 	if err != nil {
 		s.upstreamError(w, r, err)
 		return

@@ -2,8 +2,11 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
+	"math"
 	"net/http"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -27,13 +30,25 @@ func (s *server) nodeAuth(next func(http.ResponseWriter, *http.Request, store.No
 			decoy()
 			return
 		}
-		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		node, err := s.Nodes.Authenticate(r.Context(), token)
-		if !ok || err != nil {
-			if !s.nodeLimiter.allow(clientIP(r), time.Now()) {
-				s.Logger.Warn("node auth rate limit hit", "ip", clientIP(r))
-			}
+		ip, now := clientIP(r), time.Now()
+		if s.nodeLimiter.blocked(ip, now) {
 			decoy()
+			return
+		}
+		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok {
+			s.nodeLimiter.allow(ip, now)
+			decoy()
+			return
+		}
+		node, err := s.Nodes.Authenticate(r.Context(), token)
+		if errors.Is(err, store.ErrNotFound) {
+			s.nodeLimiter.allow(ip, now)
+			decoy()
+			return
+		}
+		if err != nil {
+			s.handleError(w, r, err)
 			return
 		}
 		next(w, r, node)
@@ -42,12 +57,53 @@ func (s *server) nodeAuth(next func(http.ResponseWriter, *http.Request, store.No
 
 func (s *server) nodeSync(w http.ResponseWriter, r *http.Request, node store.Node) {
 	var req nodeproto.SyncRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<20)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<20)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_json", err.Error())
 		return
 	}
+	if !validSync(req) {
+		writeError(w, http.StatusBadRequest, "invalid_sync", "invalid node report")
+		return
+	}
 	// Долгий опрос: стандартный WriteTimeout сервера его не обрывает (60 с > 25 с).
-	writeJSON(w, http.StatusOK, s.Nodes.Sync(r.Context(), node, req))
+	token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	resp, err := s.Nodes.Sync(r.Context(), token, req)
+	if errors.Is(err, store.ErrNotFound) {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		s.handleError(w, r, err)
+		return
+	}
+	// The registration may have changed during the long poll.
+	if resp.Configs != nil || len(resp.Commands) > 0 || len(resp.Files) > 0 {
+		current, err := s.Nodes.Authenticate(r.Context(), token)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			s.handleError(w, r, err)
+			return
+		}
+		if err != nil || current.ID != node.ID {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func validSync(req nodeproto.SyncRequest) bool {
+	api, err := netip.ParseAddrPort(req.XrayAPI)
+	if err != nil || !api.Addr().IsLoopback() || api.Port() == 0 || len(req.TrafficID) > 128 || len(req.CommandAck) > 128 {
+		return false
+	}
+	var remaining int64 = math.MaxInt64
+	for _, d := range req.Traffic {
+		if d.Up < 0 || d.Down < 0 || d.Up > remaining || d.Down > remaining-d.Up {
+			return false
+		}
+		remaining -= d.Up + d.Down
+	}
+	return true
 }
 
 // nodeFile отдаёт узлу файл (гео-базу), который панель ему назначила.
@@ -170,7 +226,11 @@ func (s *server) deleteNode(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no such server")
 		return
 	}
-	if err := s.Nodes.Delete(r.Context(), id); err != nil {
+	if err := s.Nodes.Delete(r.Context(), id, s.Routing); err != nil {
+		if errors.Is(err, service.ErrNodeInUse) {
+			writeError(w, http.StatusConflict, "node_in_use", err.Error())
+			return
+		}
 		s.handleError(w, r, err)
 		return
 	}
@@ -185,7 +245,10 @@ func (s *server) restartNode(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no such server")
 		return
 	}
-	s.Nodes.Command(id, nodeproto.CmdRestartCores)
+	if err := s.Nodes.Command(r.Context(), id, nodeproto.CmdRestartCores); err != nil {
+		s.handleError(w, r, err)
+		return
+	}
 	w.WriteHeader(http.StatusAccepted)
 }
 
@@ -195,6 +258,9 @@ func (s *server) updateNodeAgent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no such server")
 		return
 	}
-	s.Nodes.Command(id, nodeproto.CmdUpdateAgent)
+	if err := s.Nodes.Command(r.Context(), id, nodeproto.CmdUpdateAgent); err != nil {
+		s.handleError(w, r, err)
+		return
+	}
 	w.WriteHeader(http.StatusAccepted)
 }

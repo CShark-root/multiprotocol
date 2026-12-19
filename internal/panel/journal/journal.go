@@ -5,10 +5,14 @@ package journal
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"panel/internal/panel/store"
@@ -23,8 +27,9 @@ const (
 )
 
 type Hub struct {
-	store *store.Store
-	in    chan store.LogEntry
+	store   *store.Store
+	in      chan store.LogEntry
+	dropped atomic.Uint64
 
 	mu   sync.Mutex
 	subs map[chan store.LogEntry]struct{}
@@ -41,12 +46,24 @@ func (h *Hub) Run(ctx context.Context) {
 	defer flush.Stop()
 	defer prune.Stop()
 	var batch []store.LogEntry
+	retry := false
 	write := func() {
+		if count := h.dropped.Swap(0); count > 0 {
+			fmt.Fprintln(os.Stderr, "journal: dropped entries:", count)
+		}
 		if len(batch) == 0 {
 			return
 		}
-		// Best effort: a failed write must not block or recurse into logging.
-		h.store.InsertLogs(context.Background(), batch)
+		// Avoid logging through the hub itself on database errors.
+		if err := h.store.InsertLogs(context.Background(), batch); err != nil {
+			if !retry {
+				fmt.Fprintln(os.Stderr, "journal: database write failed, retrying:", err)
+			}
+			retry = true
+			return
+		}
+		retry = false
+		clear(batch)
 		batch = batch[:0]
 	}
 	h.prune()
@@ -55,20 +72,20 @@ func (h *Hub) Run(ctx context.Context) {
 		case <-ctx.Done():
 			// Drain what is still queued so the last lines before a
 			// shutdown are not lost.
-			for {
-				select {
-				case e := <-h.in:
-					batch = append(batch, e)
-					continue
-				default:
-				}
-				break
+			for remaining := len(h.in); remaining > 0; remaining-- {
+				batch = append(batch, <-h.in)
 			}
 			write()
+			if retry {
+				fmt.Fprintln(os.Stderr, "journal: unsaved entries at shutdown:", len(batch))
+			}
 			return
 		case e := <-h.in:
 			batch = append(batch, e)
-			if len(batch) >= 500 {
+			if retry && len(batch) > cap(h.in) {
+				batch = batch[:cap(h.in)]
+				h.dropped.Add(1)
+			} else if !retry && len(batch) >= 500 {
 				write()
 			}
 		case <-flush.C:
@@ -81,9 +98,10 @@ func (h *Hub) Run(ctx context.Context) {
 
 func (h *Hub) prune() {
 	now := time.Now()
-	h.store.PruneLogs(context.Background(), keepFor, keepRows, now)
-	h.store.PruneEvents(context.Background(), eventsKeep, now)
-	h.store.PruneTrafficDaily(context.Background(), now.Local().AddDate(0, 0, -trafficDays).Format(time.DateOnly))
+	ctx := context.Background()
+	if err := errors.Join(h.store.PruneLogs(ctx, keepFor, keepRows, now), h.store.PruneEvents(ctx, eventsKeep, now), h.store.PruneTrafficDaily(ctx, now.Local().AddDate(0, 0, -trafficDays).Format(time.DateOnly))); err != nil {
+		fmt.Fprintln(os.Stderr, "journal: cleanup failed:", err)
+	}
 }
 
 // Subscribe returns new entries as they arrive. Slow readers miss entries
@@ -104,6 +122,7 @@ func (h *Hub) publish(e store.LogEntry) {
 	select {
 	case h.in <- e:
 	default: // database writer is behind; drop rather than block
+		h.dropped.Add(1)
 	}
 	h.mu.Lock()
 	for ch := range h.subs {
@@ -136,7 +155,7 @@ func (h *handler) Handle(ctx context.Context, r slog.Record) error {
 				e.Source = a.Value.String()
 				return
 			}
-			e.Fields[h.prefix+a.Key] = a.Value.String()
+			e.Fields[h.prefix+a.Key] = clean(a.Value.String())
 		}
 		for _, a := range h.attrs {
 			add(a)
@@ -183,7 +202,7 @@ func clean(s string) string {
 	if len(s) > maxMsgBytes {
 		s = s[:maxMsgBytes] + "…"
 	}
-	return s
+	return strings.ToValidUTF8(s, "")
 }
 
 // coreLevel recognises the level words Xray ("[Warning]"), Hysteria and

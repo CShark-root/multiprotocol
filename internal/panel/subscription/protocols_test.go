@@ -107,14 +107,41 @@ func TestSingBoxClientConfig(t *testing.T) {
 	if _, ok := byTag["XHTTP"]; ok {
 		t.Error("sing-box has no XHTTP; it must be skipped")
 	}
-	if _, ok := byTag["Vision"]; ok != singboxRealityWorks {
-		t.Errorf("Reality outbounds present = %v, want %v", ok, singboxRealityWorks)
+	if byTag["Vision"]["flow"] != "xtls-rprx-vision" {
+		t.Error("missing VLESS Vision")
 	}
 	if byTag["STLS"]["detour"] != "STLS (shadowtls)" || byTag["STLS (shadowtls)"]["type"] != "shadowtls" {
 		t.Errorf("shadowtls chain: %v / %v", byTag["STLS"], byTag["STLS (shadowtls)"])
 	}
 	auto := byTag["auto"]["outbounds"].([]any)
-	if len(auto) != 1 {
+	if len(auto) != 2 {
 		t.Errorf("auto group must list only the usable methods, got %v", auto)
+	}
+}
+
+func TestRealityTransportCompatibility(t *testing.T) {
+	for _, protocol := range []string{"vless", "trojan"} {
+		for _, transport := range []string{"tcp", "grpc", "xhttp"} {
+			ib := store.Inbound{Protocol: protocol, Transport: transport, Port: 443, Settings: store.InboundSettings{Reality: reality(), GRPC: &store.GRPCSettings{ServiceName: "test"}, XHTTP: &store.XHTTPSettings{Path: "/x"}}}
+			ib.Settings.Reality.Fingerprint = "edge"
+			sb := singboxOutbounds(ib, user, "vpn.example.org")
+			mh := mihomoProxy(ib, user, "vpn.example.org")
+			if transport == "xhttp" {
+				if len(sb) != 0 || (mh == nil) != (protocol == "trojan") {
+					t.Errorf("XHTTP compatibility %s", protocol)
+				}
+				continue
+			}
+			if len(sb) != 1 || mh == nil {
+				t.Fatalf("missing %s %s", protocol, transport)
+			}
+			key := "servername"
+			if protocol == "trojan" {
+				key = "sni"
+			}
+			if mh[key] != "www.microsoft.com" || sb[0]["tls"].(map[string]any)["utls"].(map[string]any)["fingerprint"] != "chrome" {
+				t.Errorf("bad REALITY options %s %s", protocol, transport)
+			}
+		}
 	}
 }

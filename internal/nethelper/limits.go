@@ -39,10 +39,6 @@ func validSpeedLimits(limits []SpeedLimit) error {
 	return nil
 }
 
-func speedLimitBatch(iface string) string {
-	return fmt.Sprintf("qdisc del dev %s ingress\nqdisc del dev %s root\nqdisc add dev %s root fq\n", iface, iface, iface)
-}
-
 func speedLimitRuleset(limits []SpeedLimit) string {
 	var b strings.Builder
 	b.WriteString("table inet panel_speed\ndelete table inet panel_speed\ntable netdev panel_speed\ndelete table netdev panel_speed\n")
@@ -59,99 +55,21 @@ func speedLimitRuleset(limits []SpeedLimit) string {
 	return b.String()
 }
 
-func defaultInterface(ctx context.Context) (string, error) {
-	for _, args := range [][]string{{"route", "show", "default"}, {"-6", "route", "show", "default"}} {
-		out, err := exec.CommandContext(ctx, "ip", args...).Output()
-		if err != nil {
-			continue
-		}
-		fields := strings.Fields(string(out))
-		for i := 0; i+1 < len(fields); i++ {
-			if fields[i] == "dev" && validIface(fields[i+1]) {
-				return fields[i+1], nil
-			}
-		}
-	}
-	return "", errors.New("cannot find the default network interface")
-}
-
-func validIface(s string) bool {
-	if s == "" || len(s) > 15 {
-		return false
-	}
-	for _, r := range s {
-		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' || r == '.') {
-			return false
-		}
-	}
-	return true
-}
-
-func removeLimitInterfaces(ctx context.Context) error {
-	out, err := exec.CommandContext(ctx, "ip", "-o", "link", "show").Output()
-	if err != nil {
-		return fmt.Errorf("list IFB interfaces: %w", err)
-	}
-	for _, line := range strings.Split(string(out), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			continue
-		}
-		name, _, _ := strings.Cut(fields[1], "@")
-		if !strings.HasPrefix(name, "ifb-p") && name != "ifb-panel" {
-			continue
-		}
-		if out, err := exec.CommandContext(ctx, "ip", "link", "del", "dev", name).CombinedOutput(); err != nil {
-			return fmt.Errorf("remove IFB %s: %s", name, strings.TrimSpace(string(out)))
-		}
-	}
-	return nil
-}
-
-func missingQdiscOutput(out string) bool {
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "Command failed -:") ||
-			line == "Error: Invalid handle." || line == "Error: No such file or directory." ||
-			line == "Error: Cannot find specified qdisc on specified device." ||
-			line == "Error: Cannot delete qdisc with handle of zero." {
-			continue
-		}
-		return false
-	}
-	return true
-}
-
+// Only replace panel-owned nftables rules. The host may manage its own queues.
 func applySpeedLimits(ctx context.Context, limits []SpeedLimit) error {
-	if _, err := exec.LookPath("tc"); err != nil {
-		return errors.New("tc is not installed (apt install iproute2)")
-	}
-	if _, err := exec.LookPath("nft"); err != nil {
-		return errors.New("nft is not installed (apt install nftables)")
-	}
-	iface, err := defaultInterface(ctx)
-	if err != nil {
-		return err
-	}
-	if err := removeLimitInterfaces(ctx); err != nil {
-		return err
-	}
 	nft := exec.CommandContext(ctx, "nft", "-f", "-")
 	nft.Stdin = strings.NewReader(speedLimitRuleset(limits))
 	if out, err := nft.CombinedOutput(); err != nil {
-		return fmt.Errorf("nft speed marks: %s", strings.TrimSpace(string(out)))
-	}
-	cmd := exec.CommandContext(ctx, "tc", "-force", "-batch", "-")
-	cmd.Stdin = strings.NewReader(speedLimitBatch(iface))
-	if out, err := cmd.CombinedOutput(); err != nil && !missingQdiscOutput(string(out)) {
-		return fmt.Errorf("tc: %s", strings.TrimSpace(string(out)))
+		return fmt.Errorf("nft speed marks: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
 
 type limitState struct {
-	mu      sync.Mutex
-	current []SpeedLimit
+	mu          sync.Mutex
+	current     []SpeedLimit
+	initialized bool
+	apply       func(context.Context, []SpeedLimit) error
 }
 
 func (s *limitState) handle(log *slog.Logger, w http.ResponseWriter, r *http.Request) {
@@ -163,17 +81,18 @@ func (s *limitState) handle(log *slog.Logger, w http.ResponseWriter, r *http.Req
 	slices.SortFunc(limits, func(a, b SpeedLimit) int { return int(a.Mark) - int(b.Mark) })
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if slices.Equal(limits, s.current) {
+	if s.initialized && slices.Equal(limits, s.current) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	c, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	if err := applySpeedLimits(c, limits); err != nil {
+	if err := s.apply(c, limits); err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
 	s.current = limits
+	s.initialized = true
 	log.Info("speed limits applied", "users", len(limits))
 	w.WriteHeader(http.StatusNoContent)
 }

@@ -15,10 +15,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
+	"panel/internal/nethelper"
 	"panel/internal/panel/domain"
+	"panel/internal/panel/routing"
 	"panel/internal/panel/store"
 	"panel/internal/panel/tlsutil"
 	"panel/internal/panel/validate"
@@ -33,10 +36,12 @@ type ProtocolSpec struct {
 }
 
 var protocols = map[string]ProtocolSpec{
-	"vless":  {Core: "xray", Networks: []string{"tcp"}, Transports: []string{"xhttp", "tcp", "grpc"}, Security: "reality"},
-	"trojan": {Core: "xray", Networks: []string{"tcp"}, Transports: []string{"tcp", "xhttp", "grpc"}, Security: "reality"},
-	// VLESS + Reality на ядре sing-box: его Reality пускает и клиентов sing-box
-	// (Hiddify), которых Xray 26.9.8+ не пускает без ключа ML-KEM.
+	"wireguard": {Core: "xray", Networks: []string{"udp"}, Transports: []string{"udp"}, Security: "wireguard"},
+	"masque":    {Core: "xray", Networks: []string{"udp"}, Transports: []string{"quic"}, Security: "tls"},
+	"masque-h2": {Core: "xray", Networks: []string{"tcp"}, Transports: []string{"tcp"}, Security: "tls"},
+	"vless":     {Core: "xray", Networks: []string{"tcp"}, Transports: []string{"xhttp", "tcp", "grpc"}, Security: "reality"},
+	"trojan":    {Core: "xray", Networks: []string{"tcp"}, Transports: []string{"tcp", "xhttp", "grpc"}, Security: "reality"},
+	// Separate server for clients with older REALITY implementations.
 	"vless-sb":    {Core: "singbox", Networks: []string{"tcp"}, Transports: []string{"tcp"}, Security: "reality"},
 	"vmess":       {Core: "xray", Networks: []string{"tcp"}, Transports: []string{"ws", "tcp"}, Security: "none"},
 	"shadowsocks": {Core: "xray", Networks: []string{"tcp", "udp"}, Transports: []string{"tcp"}, Security: "none"},
@@ -47,7 +52,7 @@ var protocols = map[string]ProtocolSpec{
 }
 
 // ProtocolOrder is the order the UI offers protocols in.
-var ProtocolOrder = []string{"vless", "vless-sb", "trojan", "shadowsocks", "vmess", "hysteria2", "tuic", "anytls", "shadowtls"}
+var ProtocolOrder = []string{"vless", "vless-sb", "trojan", "shadowsocks", "vmess", "hysteria2", "wireguard", "masque", "masque-h2", "tuic", "anytls", "shadowtls"}
 
 func Spec(protocol string) (ProtocolSpec, bool) {
 	p, ok := protocols[protocol]
@@ -66,14 +71,20 @@ const (
 	AppsMihomo  = "mihomo"
 )
 
-// ClientApps says which app families can connect to an inbound. VLESS and
-// Trojan are Xray-only: sing-box has no XHTTP, and sing-box 1.14 clients
-// fail Reality verification against Xray 26 servers (tested on the VM). TUIC,
-// AnyTLS and ShadowTLS are sing-box protocols.
-func ClientApps(protocol string) []string {
+// ClientApps mirrors the transports supported by each subscription format.
+func ClientApps(protocol, transport string) []string {
 	switch protocol {
-	// Reality нового Xray (26.9.8+) клиенты sing-box пока не проходят.
+	case "wireguard":
+		return []string{"wireguard"}
+	case "masque", "masque-h2":
+		return []string{AppsXray}
 	case "vless", "trojan":
+		if protocol == "trojan" && transport == "xhttp" {
+			return []string{AppsXray}
+		}
+		if transport == "tcp" || transport == "grpc" {
+			return []string{AppsXray, AppsMihomo, AppsSingBox}
+		}
 		return []string{AppsXray, AppsMihomo}
 	case "shadowsocks", "vmess", "hysteria2", "vless-sb":
 		return []string{AppsXray, AppsMihomo, AppsSingBox}
@@ -131,6 +142,7 @@ type InboundInput struct {
 }
 
 type Inbounds struct {
+	writeMu   sync.Mutex // serialize port validation and the corresponding write
 	store     *store.Store
 	now       func() time.Time
 	changed   func()
@@ -175,9 +187,11 @@ func (s *Inbounds) Create(ctx context.Context, adminID int64, in InboundInput) (
 }
 
 func (s *Inbounds) create(ctx context.Context, in InboundInput, testKit bool) (store.Inbound, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	// TLS protocols default to the panel domain when it has a certificate: a
 	// real certificate is the one every client app accepts.
-	if in.ServerName == "" && !testKit && s.defaultSNI != nil && (in.Protocol == "hysteria2" || in.Protocol == "tuic" || in.Protocol == "anytls") {
+	if in.ServerName == "" && !testKit && s.defaultSNI != nil && (in.Protocol == "hysteria2" || in.Protocol == "tuic" || in.Protocol == "anytls" || in.Protocol == "masque" || in.Protocol == "masque-h2") {
 		in.ServerName = s.defaultSNI()
 	}
 	f, err := s.normalize(ctx, in, nil)
@@ -192,6 +206,8 @@ func (s *Inbounds) create(ctx context.Context, in InboundInput, testKit bool) (s
 }
 
 func (s *Inbounds) Update(ctx context.Context, adminID, id int64, in InboundInput) (store.Inbound, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	cur, err := s.store.GetInbound(ctx, id)
 	if err != nil {
 		return store.Inbound{}, err
@@ -214,6 +230,8 @@ func (s *Inbounds) Update(ctx context.Context, adminID, id int64, in InboundInpu
 }
 
 func (s *Inbounds) Delete(ctx context.Context, adminID, id int64) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	if err := s.store.DeleteInbound(ctx, id); err != nil {
 		return err
 	}
@@ -277,6 +295,11 @@ func (s *Inbounds) normalize(ctx context.Context, in InboundInput, cur *store.In
 	if err := normalizeProtocol(&f, in); err != nil {
 		return f, err
 	}
+	if f.NodeID == 0 && f.Enabled && slices.Contains(spec.Networks, "udp") {
+		if err := s.checkHopPorts(ctx, f, cur); err != nil {
+			return f, err
+		}
+	}
 	if err := s.checkSharedSNI(ctx, f, cur); err != nil {
 		return f, err
 	}
@@ -304,7 +327,7 @@ func normalizeProtocol(f *store.InboundFields, in InboundInput) error {
 		f.Settings.Shadowsocks = &store.ShadowsocksSettings{Method: SS2022Method}
 	case "hysteria2":
 		return normalizeHysteria(f, in)
-	case "tuic", "anytls":
+	case "tuic", "anytls", "masque", "masque-h2":
 		sni, err := normalizeSNI(in.ServerName, "www.bing.com")
 		if err != nil {
 			return err
@@ -442,6 +465,15 @@ func fillSecrets(f *store.InboundFields, in InboundInput, cur *store.Inbound, ce
 	if cur != nil {
 		old = cur.Settings
 	}
+	if f.Protocol == "wireguard" {
+		if cur != nil {
+			f.Settings.WireGuardSeed = old.WireGuardSeed
+		} else {
+			seed := make([]byte, 32)
+			rand.Read(seed)
+			f.Settings.WireGuardSeed = base64.StdEncoding.EncodeToString(seed)
+		}
+	}
 	if r := f.Settings.Reality; r != nil {
 		if old.Reality != nil {
 			r.PrivateKey, r.PublicKey, r.ShortIDs = old.Reality.PrivateKey, old.Reality.PublicKey, old.Reality.ShortIDs
@@ -512,6 +544,15 @@ func (s *Inbounds) checkPort(ctx context.Context, port int, network, proto strin
 	if node == 0 && network == "tcp" && port == s.panelPort {
 		return validate.Fail("port", "this port is used by the panel itself")
 	}
+	if network == "tcp" {
+		var settings routing.Settings
+		if _, err := s.store.GetSetting(ctx, routingKey, &settings); err != nil {
+			return err
+		}
+		if routingPort(settings, node, port) {
+			return validate.Fail("port", "TCP port reserved by routing")
+		}
+	}
 	all, err := s.store.ListInbounds(ctx)
 	if err != nil {
 		return err
@@ -536,6 +577,20 @@ func (s *Inbounds) checkPort(ctx context.Context, port int, network, proto strin
 	return nil
 }
 
+func (s *Inbounds) SuggestProtocolPort(ctx context.Context, protocol string) int {
+	networks := Networks(protocol)
+	if networks == nil {
+		networks = []string{"tcp"}
+	}
+	if protocol == "wireguard" {
+		f := store.InboundFields{Port: 51820, Protocol: protocol, Enabled: true}
+		if s.checkPort(ctx, f.Port, "udp", protocol, 0, nil) == nil && s.checkHopPorts(ctx, f, nil) == nil {
+			return f.Port
+		}
+	}
+	return s.SuggestPort(ctx, networks...)
+}
+
 // SuggestPort proposes a port free on all the given networks: 443 first
 // (the most natural port for TLS, Reality and HTTP/3), then 8443, then a
 // random high port.
@@ -550,6 +605,9 @@ next:
 			if s.checkPort(ctx, p, n, "", 0, nil) != nil {
 				continue next
 			}
+			if n == "udp" && s.checkHopPorts(ctx, store.InboundFields{Port: p, Enabled: true}, nil) != nil {
+				continue next
+			}
 		}
 		return p
 	}
@@ -560,6 +618,7 @@ next:
 // "test-kit" user with access to all of them, to compare protocols on a
 // phone. TestKitUser is reused if it exists.
 const TestKitUser = "test-kit"
+const testKitOwnerKey = "test_kit_user_id"
 
 var testKit = []struct{ Protocol, Transport, Remark string }{
 	{"vless", "xhttp", "VLESS XHTTP"},
@@ -604,10 +663,13 @@ func (s *Inbounds) CreateTestKit(ctx context.Context, adminID int64) ([]store.In
 		created = append(created, ib)
 	}
 	if _, err := s.store.GetUserByName(ctx, TestKitUser); errors.Is(err, store.ErrNotFound) {
-		_, err = s.store.CreateUser(ctx, store.UserFields{
+		createdUser, err := s.store.CreateUser(ctx, store.UserFields{
 			Name: TestKitUser, Note: "Тестовый набор", Enabled: true, ResetPeriod: "none",
 		}, rand.Text(), NewUUID(), s.now())
 		if err != nil {
+			return created, err
+		}
+		if err := s.store.SetSetting(ctx, testKitOwnerKey, createdUser.ID); err != nil {
 			return created, err
 		}
 	} else if err != nil {
@@ -633,8 +695,16 @@ func (s *Inbounds) DeleteTestKit(ctx context.Context, adminID int64) (int, error
 			n++
 		}
 	}
-	if u, err := s.store.GetUserByName(ctx, TestKitUser); err == nil {
-		if err := s.store.DeleteUser(ctx, u.ID); err != nil {
+	// A pre-existing account with the same name belongs to the administrator.
+	var owner int64
+	if _, err := s.store.GetSetting(ctx, testKitOwnerKey, &owner); err != nil {
+		return n, err
+	}
+	if owner > 0 {
+		if err := s.store.DeleteNamedUser(ctx, owner, TestKitUser); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return n, err
+		}
+		if err := s.store.SetSetting(ctx, testKitOwnerKey, int64(0)); err != nil {
 			return n, err
 		}
 	}
@@ -696,6 +766,7 @@ func NewRealityKeys() (privateKey, publicKey string, err error) {
 
 // redacted drops secrets before settings go to the audit log.
 func redacted(s store.InboundSettings) store.InboundSettings {
+	s.WireGuardSeed = ""
 	if s.Reality != nil {
 		r := *s.Reality
 		r.PrivateKey, r.MLDSA65Seed = "", ""
@@ -818,9 +889,45 @@ func (s *Inbounds) RefreshDomainCerts(ctx context.Context) error {
 	return nil
 }
 
-// normalizeHop checks a port hopping range "20000-30000". The range must
-// stay below the kernel's outgoing ports (32768+) and clear of the inbound's
-// own port; the helper checks it against listening services too.
+func hopFor(h *store.HysteriaSettings, port int) (nethelper.Hop, bool) {
+	if h == nil || h.HopPorts == "" {
+		return nethelper.Hop{}, false
+	}
+	lo, hi, _ := strings.Cut(h.HopPorts, "-")
+	a, _ := strconv.Atoi(lo)
+	b, _ := strconv.Atoi(hi)
+	return nethelper.Hop{From: a, To: b, Target: port}, true
+}
+
+func (s *Inbounds) checkHopPorts(ctx context.Context, f store.InboundFields, cur *store.Inbound) error {
+	all, err := s.store.ListInbounds(ctx)
+	if err != nil {
+		return err
+	}
+	ports := map[int]bool{f.Port: true}
+	var hops []nethelper.Hop
+	if h, ok := hopFor(f.Settings.Hysteria, f.Port); ok {
+		hops = append(hops, h)
+	}
+	for _, ib := range all {
+		if !ib.Enabled || ib.NodeID != 0 || (cur != nil && ib.ID == cur.ID) || !slices.Contains(Networks(ib.Protocol), "udp") {
+			continue
+		}
+		ports[ib.Port] = true
+		if h, ok := hopFor(ib.Settings.Hysteria, ib.Port); ok {
+			if f.Port >= h.From && f.Port <= h.To {
+				return validate.Fail("port", fmt.Sprintf("reserved by port hopping on %q", ib.Remark))
+			}
+			hops = append(hops, h)
+		}
+	}
+	if err := nethelper.CheckHops(hops, ports); err != nil {
+		return validate.Fail("hopPorts", err.Error())
+	}
+	return nil
+}
+
+// normalizeHop checks a range such as "20000-30000".
 func normalizeHop(v string, port int) (string, error) {
 	v = strings.ReplaceAll(strings.TrimSpace(v), " ", "")
 	if v == "" {

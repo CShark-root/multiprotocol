@@ -24,6 +24,10 @@ func endpoint(ib store.Inbound, host string) string {
 	return net.JoinHostPort(host, strconv.Itoa(ib.Port))
 }
 
+func WireGuardConfig(ib store.Inbound, u store.User, host string) (string, error) {
+	return compile.WireGuardProfile(ib, u, endpoint(ib, host))
+}
+
 func fragment(ib store.Inbound, u store.User) string {
 	return url.PathEscape(ib.Remark + " · " + u.Name)
 }
@@ -159,6 +163,9 @@ func AnyTLSLink(ib store.Inbound, u store.User, host string) string {
 // Link returns the share link for an inbound, or "" when the protocol has
 // no common share-link format (ShadowTLS: use the sing-box subscription).
 func Link(ib store.Inbound, u store.User, host string) string {
+	if !usable(ib) {
+		return ""
+	}
 	s := ib.Settings
 	switch {
 	case (ib.Protocol == "vless" || ib.Protocol == "vless-sb") && s.Reality != nil:
@@ -171,6 +178,8 @@ func Link(ib store.Inbound, u store.User, host string) string {
 		return ShadowsocksLink(ib, u, host)
 	case ib.Protocol == "hysteria2" && s.Hysteria != nil:
 		return Hysteria2Link(ib, u, host)
+	case compile.IsMasque(ib.Protocol):
+		return masqueLink(ib, u, host)
 	case ib.Protocol == "tuic" && s.TLS != nil:
 		return TUICLink(ib, u, host)
 	case ib.Protocol == "anytls" && s.TLS != nil:

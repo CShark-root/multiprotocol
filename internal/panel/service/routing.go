@@ -104,6 +104,9 @@ func (r *Routing) Get(ctx context.Context) (routing.Settings, error) {
 func (r *Routing) Save(ctx context.Context, adminID int64, in routing.Settings) (routing.Settings, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.saveLocked(ctx, adminID, in)
+}
+func (r *Routing) saveLocked(ctx context.Context, adminID int64, in routing.Settings) (routing.Settings, error) {
 	cur, err := r.Get(ctx)
 	if err != nil {
 		return cur, err
@@ -116,11 +119,15 @@ func (r *Routing) Save(ctx context.Context, adminID int64, in routing.Settings) 
 		return slices.ContainsFunc(users, func(u store.User) bool { return u.ID == id })
 	}
 	in.WARP.Account, in.Bridge = cur.WARP.Account, cur.Bridge
+	in.WARP.Alternate = cur.WARP.Alternate
 	if err := carryOutbounds(&in, cur); err != nil {
 		return cur, err
 	}
 	next, err := routing.Normalize(in, exists)
 	if err != nil {
+		return cur, err
+	}
+	if err := r.validateExits(ctx, next); err != nil {
 		return cur, err
 	}
 	if next.WARP.Mode != routing.WarpOff && next.WARP.Account == nil {
@@ -137,23 +144,26 @@ func (r *Routing) Save(ctx context.Context, adminID int64, in routing.Settings) 
 	return next, nil
 }
 
-// RegisterWarp creates a WARP device (replacing an existing one) and the
-// loopback bridge other cores reach it through.
-func (r *Routing) RegisterWarp(ctx context.Context, adminID int64) (routing.Settings, error) {
+// RegisterWarp switches devices, or reissues only the selected transport.
+func (r *Routing) RegisterWarp(ctx context.Context, adminID int64, transport string) (routing.Settings, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	s, err := r.Get(ctx)
 	if err != nil {
 		return s, err
 	}
-	acc, err := warp.Register(ctx)
-	if err != nil {
-		return s, err
+	old := s.WARP.Account
+	if transport == "" {
+		transport = "wireguard"
+		if old != nil && old.Masque != "" {
+			transport = "masque"
+		}
 	}
-	if old := s.WARP.Account; old != nil {
-		warp.Delete(ctx, old) // the old device is useless now; best effort
+	if transport != "masque" && transport != "wireguard" {
+		return s, validate.Fail("transport", "wireguard or masque")
 	}
-	s.WARP.Account = acc
+	masque := transport == "masque"
+	switching := old != nil && (old.Masque != "") != masque
 	if s.WARP.Mode == routing.WarpOff {
 		s.WARP.Mode = routing.WarpRules
 	}
@@ -164,10 +174,33 @@ func (r *Routing) RegisterWarp(ctx context.Context, adminID int64) (routing.Sett
 		}
 		s.Bridge = routing.Bridge{Port: port, User: "warp", Password: randomToken(16)}
 	}
-	if err := r.store.SetSetting(ctx, routingKey, s); err != nil {
+	var acc *routing.WarpAccount
+	reuse := switching && s.WARP.Alternate != nil
+	switch {
+	case reuse:
+		acc = s.WARP.Alternate
+	case masque:
+		acc, err = warp.RegisterMasque(ctx)
+	default:
+		acc, err = warp.Register(ctx)
+	}
+	if err != nil {
 		return s, err
 	}
-	r.audit(ctx, adminID, "warp.register", "warp", acc.ID, nil)
+	if switching {
+		s.WARP.Alternate = old
+	}
+	s.WARP.Account = acc
+	if err := r.store.SetSetting(ctx, routingKey, s); err != nil {
+		if !reuse && (old == nil || old.ID != acc.ID) {
+			revokeDevice(ctx, acc)
+		}
+		return s, err
+	}
+	if !switching && old != nil && old.ID != acc.ID {
+		revokeDevice(ctx, old)
+	}
+	r.audit(ctx, adminID, "warp.register", "warp", acc.ID, map[string]any{"transport": transport, "reused": reuse})
 	r.changed()
 	return s, nil
 }
@@ -180,7 +213,7 @@ func (r *Routing) SetWarpLicense(ctx context.Context, adminID int64, license str
 	if err != nil {
 		return s, err
 	}
-	if s.WARP.Account == nil {
+	if s.WARP.Account == nil || s.WARP.Account.Masque != "" {
 		return s, ErrNoWarp
 	}
 	if len(license) < 8 || len(license) > 64 {
@@ -206,12 +239,13 @@ func (r *Routing) DeleteWarp(ctx context.Context, adminID int64) (routing.Settin
 	if err != nil {
 		return s, err
 	}
-	if s.WARP.Account != nil {
-		warp.Delete(ctx, s.WARP.Account)
-	}
-	s.WARP = routing.WarpSettings{Mode: routing.WarpOff}
+	old := s.WARP.Account
+	s.WARP = routing.WarpSettings{Mode: routing.WarpOff, Account: s.WARP.Alternate}
 	if err := r.store.SetSetting(ctx, routingKey, s); err != nil {
 		return s, err
+	}
+	if old != nil {
+		revokeDevice(ctx, old)
 	}
 	r.audit(ctx, adminID, "warp.delete", "warp", "", nil)
 	r.changed()
@@ -225,11 +259,12 @@ func (r *Routing) CheckWarp(ctx context.Context) (through, direct warp.Trace, er
 	if err != nil {
 		return
 	}
-	direct, _ = warp.Check(ctx, nil)
+
 	if !s.WarpUsable() || s.Bridge.Port == 0 {
 		return through, direct, ErrNoWarp
 	}
-	through, err = warp.Check(ctx, &s.Bridge)
+	through, err = warp.CheckWARP(ctx, &s.Bridge)
+	direct, _ = warp.Check(ctx, nil)
 	return through, direct, err
 }
 
@@ -305,9 +340,13 @@ func (r *Routing) GeoCodes() (sites, ips []string) {
 	r.listMu.Lock()
 	defer r.listMu.Unlock()
 	if files != r.listKey {
-		r.listSites, _ = geo.Codes(filepath.Join(r.geoDir, "geosite.dat"))
-		r.listIPs, _ = geo.Codes(filepath.Join(r.geoDir, "geoip.dat"))
+		var err1, err2 error
+		r.listSites, err1 = geo.Codes(filepath.Join(r.geoDir, "geosite.dat"))
+		r.listIPs, err2 = geo.Codes(filepath.Join(r.geoDir, "geoip.dat"))
 		r.listKey = files
+		if err1 != nil || err2 != nil {
+			r.listKey = ""
+		}
 		debug.FreeOSMemory()
 	}
 	return r.listSites, r.listIPs
@@ -390,6 +429,9 @@ func (r *Routing) Compile(ctx context.Context) (compile.Routing, error) {
 			r.log.Warn("read geo databases", "err", err)
 		}
 		r.cacheKey, r.cacheSite, r.cacheIP = key, siteMap, ipMap
+		if err1 != nil && len(sites) > 0 || err2 != nil && len(ips) > 0 {
+			r.cacheKey = ""
+		}
 		// The databases are read whole (tens of MB) to keep a few categories;
 		// hand that memory back now rather than at the next GC cycle.
 		debug.FreeOSMemory()
@@ -464,8 +506,14 @@ func carryOutbounds(in *routing.Settings, cur routing.Settings) error {
 		o := &in.Outbounds[i]
 		// Ключи каскада — только с сервера, не из запроса.
 		o.Cascade = nil
-		if old := findOutbound(cur, o.ID); old != nil && old.Server == o.Server {
-			o.Cascade = old.Cascade
+		if old := findOutbound(cur, o.ID); old != nil {
+			// Older web clients only send the ID and name on unrelated edits.
+			if o.Server == "" && o.Link == "" {
+				o.Server = old.Server
+			}
+			if old.Server == o.Server {
+				o.Cascade = old.Cascade
+			}
 		}
 		if o.Server != "" && o.Cascade == nil {
 			c, err := newCascade()
@@ -516,6 +564,11 @@ func (r *Routing) CheckOutbound(ctx context.Context, id string) (warp.Trace, err
 	if o == nil {
 		return warp.Trace{}, store.ErrNotFound
 	}
+	// ForServer resolves the local destination to direct and creates no
+	// SOCKS bridge for it. Never fall back to direct for a remote exit.
+	if o.Server == routing.MainServer {
+		return warp.Check(ctx, nil)
+	}
 	return warp.Check(ctx, &o.Bridge)
 }
 
@@ -565,6 +618,8 @@ func (r *Routing) remember(ctx context.Context, cur, next routing.Settings) {
 	}
 	var list []RoutingVersion
 	r.store.GetSetting(ctx, routingHistoryKey, &list)
+	// Rollback always preserves live devices. Never archive their credentials.
+	cur.WARP.Account, cur.WARP.Alternate = nil, nil
 	list = append([]RoutingVersion{{At: r.now().UTC(), Changed: changed, Settings: cur}}, list...)
 	if len(list) > historyKeep {
 		list = list[:historyKeep]
@@ -585,22 +640,22 @@ func (r *Routing) History(ctx context.Context) []RoutingVersion {
 // Rollback brings version i back. WARP and the bridges are live resources,
 // not settings, so they stay as they are now.
 func (r *Routing) Rollback(ctx context.Context, adminID int64, i int) (routing.Settings, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	list := r.History(ctx)
 	if i < 0 || i >= len(list) {
 		return routing.Settings{}, store.ErrNotFound
 	}
 	old := list[i].Settings
-	r.mu.Lock()
 	cur, err := r.Get(ctx)
-	r.mu.Unlock()
 	if err != nil {
 		return cur, err
 	}
-	old.WARP.Account = cur.WARP.Account
+	old.WARP.Account, old.WARP.Alternate = cur.WARP.Account, cur.WARP.Alternate
 	if old.WARP.Account == nil {
 		old.WARP.Mode = routing.WarpOff
 	}
-	next, err := r.Save(ctx, adminID, old)
+	next, err := r.saveLocked(ctx, adminID, old)
 	if err == nil {
 		r.audit(ctx, adminID, "routing.rollback", "routing", "", map[string]any{"to": list[i].At})
 	}
@@ -619,6 +674,7 @@ func (r *Routing) RunWarpWatch(ctx context.Context, restartXray func() error) {
 	t := time.NewTicker(5 * time.Minute)
 	defer t.Stop()
 	fails := 0
+	var accountID string
 	var downSince time.Time
 	for {
 		select {
@@ -632,7 +688,12 @@ func (r *Routing) RunWarpWatch(ctx context.Context, restartXray func() error) {
 			continue
 		}
 		c, cancel := context.WithTimeout(ctx, 20*time.Second)
-		_, err = warp.Check(c, &s.Bridge)
+		if accountID != s.WARP.Account.ID {
+			accountID = s.WARP.Account.ID
+			fails = 0
+			downSince = time.Time{}
+		}
+		_, err = warp.CheckWARP(c, &s.Bridge)
 		cancel()
 		if err == nil {
 			fails = 0
@@ -652,10 +713,15 @@ func (r *Routing) RunWarpWatch(ctx context.Context, restartXray func() error) {
 		if downSince.IsZero() {
 			downSince = r.now()
 		}
-		ep, rerr := r.rotateWarp(ctx)
-		if rerr != nil {
-			// Не вышло сменить порт — хотя бы перезапускаем Xray.
-			r.log.Warn("rotate warp endpoint", "err", rerr)
+		ep, rerr := r.rotateWarp(ctx, accountID, s.WARP.Account.Endpoint)
+		if rerr == ErrNoWarp || ctx.Err() != nil {
+			continue
+		}
+		if rerr != nil || s.WARP.Account.Masque != "" {
+			// MASQUE stays on UDP 443. Only WireGuard rotates ports.
+			if rerr != nil {
+				r.log.Warn("rotate warp endpoint", "err", rerr)
+			}
 			if rerr := restartXray(); rerr != nil {
 				r.log.Warn("restart xray for warp", "err", rerr)
 			}
@@ -665,15 +731,18 @@ func (r *Routing) RunWarpWatch(ctx context.Context, restartXray func() error) {
 }
 
 // rotateWarp переводит WARP на следующий порт и применяет конфиг.
-func (r *Routing) rotateWarp(ctx context.Context) (string, error) {
+func (r *Routing) rotateWarp(ctx context.Context, id, endpoint string) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	s, err := r.Get(ctx)
 	if err != nil {
 		return "", err
 	}
-	if s.WARP.Account == nil {
+	if !s.WarpUsable() || s.WARP.Account.ID != id || s.WARP.Account.Endpoint != endpoint {
 		return "", ErrNoWarp
+	}
+	if s.WARP.Account.Masque != "" {
+		return endpoint, nil
 	}
 	s.WARP.Account.Endpoint = warp.NextEndpoint(s.WARP.Account.Endpoint)
 	if err := r.store.SetSetting(ctx, routingKey, s); err != nil {
@@ -693,4 +762,73 @@ func newCascade() (*routing.Cascade, error) {
 		Port: 20000 + int(randomUint16()%40000), UUID: NewUUID(),
 		PrivateKey: priv, PublicKey: pub, ShortID: randomHex(8), SNI: "www.microsoft.com",
 	}, nil
+}
+func revokeDevice(ctx context.Context, acc *routing.WarpAccount) {
+	if acc.Token == "" {
+		return
+	}
+	c, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	_ = warp.Delete(c, acc)
+}
+func routingPort(s routing.Settings, node int64, port int) bool {
+	server := strconv.FormatInt(node, 10)
+	if node == 0 {
+		server = routing.MainServer
+		if s.Bridge.Port == port {
+			return true
+		}
+	}
+	for _, o := range s.Outbounds {
+		if o.Bridge.Port == port || o.Server == server && o.Cascade != nil && o.Cascade.Port == port {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Routing) validateExits(ctx context.Context, s routing.Settings) error {
+	if len(s.Outbounds) == 0 {
+		return nil
+	}
+	nodes, err := r.store.ListNodes(ctx)
+	if err != nil {
+		return err
+	}
+	servers := map[string]bool{routing.MainServer: true}
+	for _, n := range nodes {
+		servers[strconv.FormatInt(n.ID, 10)] = true
+	}
+	bridges := map[int]bool{s.Bridge.Port: true}
+	for _, o := range s.Outbounds {
+		if bridges[o.Bridge.Port] {
+			return validate.Fail("outbounds", "duplicate bridge port")
+		}
+		bridges[o.Bridge.Port] = true
+	}
+	used := map[string]bool{}
+	for _, o := range s.Outbounds {
+		if o.Server == "" {
+			continue
+		}
+		if !servers[o.Server] || o.Cascade == nil {
+			return validate.Fail("outbounds", "unknown cascade server")
+		}
+		port := o.Cascade.Port
+		key := o.Server + ":" + strconv.Itoa(port)
+		if used[key] || bridges[port] {
+			return validate.Fail("outbounds", "cascade port already in use")
+		}
+		used[key] = true
+	}
+	ins, err := r.store.ListInbounds(ctx)
+	if err != nil {
+		return err
+	}
+	for _, ib := range ins {
+		if ib.Enabled && slices.Contains(Networks(ib.Protocol), "tcp") && routingPort(s, ib.NodeID, ib.Port) {
+			return validate.Fail("outbounds", "TCP port already used by inbound: "+strconv.Itoa(ib.Port))
+		}
+	}
+	return nil
 }

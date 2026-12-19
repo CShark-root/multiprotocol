@@ -35,14 +35,10 @@ type Service struct {
 
 	dummyOnce sync.Once
 	dummyHash string
-
-	// Last TOTP step accepted per admin: a code works only once.
-	totpMu   sync.Mutex
-	lastStep map[int64]int64
 }
 
 func NewService(st *store.Store) *Service {
-	return &Service{store: st, now: time.Now, lastStep: map[int64]int64{}}
+	return &Service{store: st, now: time.Now}
 }
 
 func validPassword(p string) error {
@@ -50,21 +46,6 @@ func validPassword(p string) error {
 		return validate.Fail("password", "10-128 characters")
 	}
 	return nil
-}
-
-// checkTOTP verifies a code and refuses to accept the same step twice.
-func (s *Service) checkTOTP(adminID int64, secret, code string) bool {
-	step, ok := verifyTOTP(secret, code, s.now())
-	if !ok {
-		return false
-	}
-	s.totpMu.Lock()
-	defer s.totpMu.Unlock()
-	if step <= s.lastStep[adminID] {
-		return false
-	}
-	s.lastStep[adminID] = step
-	return true
 }
 
 func (s *Service) SetupRequired(ctx context.Context) (bool, error) {
@@ -111,11 +92,19 @@ func (s *Service) Login(ctx context.Context, username, password, code, ip, userA
 		if code == "" {
 			return "", store.Admin{}, ErrTOTPRequired
 		}
-		if !s.checkTOTP(admin.ID, admin.TOTPSecret, code) {
+		step, valid := verifyTOTP(admin.TOTPSecret, code, s.now())
+		if !valid {
+			return "", store.Admin{}, ErrInvalidTOTP
+		}
+		used, err := s.store.ConsumeTOTP(ctx, admin, step)
+		if err != nil {
+			return "", store.Admin{}, err
+		}
+		if !used {
 			return "", store.Admin{}, ErrInvalidTOTP
 		}
 	}
-	token, err := s.CreateSession(ctx, admin.ID, ip, userAgent)
+	token, err := s.CreateSession(ctx, admin, ip, userAgent)
 	return token, admin, err
 }
 
@@ -128,11 +117,7 @@ func (s *Service) ChangePassword(ctx context.Context, admin store.Admin, current
 	if err := validPassword(next); err != nil {
 		return err
 	}
-	if err := s.store.SetAdminPassword(ctx, admin.ID, HashPassword(next)); err != nil {
-		return err
-	}
-	_, err := s.store.DeleteOtherSessions(ctx, admin.ID, hashToken(keepToken))
-	return err
+	return s.store.ChangeAdminPassword(ctx, admin, HashPassword(next), hashToken(keepToken), false)
 }
 
 // ConfirmPassword is for dangerous actions that need a fresh proof.
@@ -143,29 +128,64 @@ func (s *Service) ConfirmPassword(admin store.Admin, password string) error {
 	return nil
 }
 
-// EnableTOTP stores a secret the admin's app produced a valid code for.
-func (s *Service) EnableTOTP(ctx context.Context, admin store.Admin, secret, code string) error {
-	if _, err := b32.DecodeString(secret); err != nil || len(secret) < 16 {
-		return validate.Fail("secret", "invalid secret")
-	}
-	if !s.checkTOTP(admin.ID, secret, code) {
-		return ErrInvalidTOTP
-	}
-	return s.store.SetAdminTOTP(ctx, admin.ID, secret)
-}
-
-// DisableTOTP needs both the password and a current code.
-func (s *Service) DisableTOTP(ctx context.Context, admin store.Admin, password, code string) error {
+// ConfirmRestore requires fresh proof for every configured login factor.
+func (s *Service) ConfirmRestore(ctx context.Context, admin store.Admin, password, code string) error {
 	if err := s.ConfirmPassword(admin, password); err != nil {
 		return err
 	}
 	if admin.TOTPSecret == "" {
 		return nil
 	}
-	if !s.checkTOTP(admin.ID, admin.TOTPSecret, code) {
+	step, ok := verifyTOTP(admin.TOTPSecret, code, s.now())
+	if !ok {
 		return ErrInvalidTOTP
 	}
-	return s.store.SetAdminTOTP(ctx, admin.ID, "")
+	used, err := s.store.ConsumeTOTP(ctx, admin, step)
+	if err != nil {
+		return err
+	}
+	if !used {
+		return ErrInvalidTOTP
+	}
+	return nil
+}
+
+// EnableTOTP stores a secret the admin's app produced a valid code for.
+func (s *Service) EnableTOTP(ctx context.Context, admin store.Admin, secret, code, keepToken string) error {
+	if admin.TOTPSecret != "" {
+		return store.ErrConflict
+	}
+	key, err := b32.DecodeString(secret)
+	if err != nil || len(key) < 10 || b32.EncodeToString(key) != secret {
+		return validate.Fail("secret", "invalid secret")
+	}
+	step, ok := verifyTOTP(secret, code, s.now())
+	if !ok {
+		return ErrInvalidTOTP
+	}
+	return s.store.SetAdminTOTP(ctx, admin, secret, step, hashToken(keepToken))
+}
+
+// DisableTOTP needs both the password and a current code.
+func (s *Service) DisableTOTP(ctx context.Context, admin store.Admin, password, code, keepToken string) error {
+	if err := s.ConfirmPassword(admin, password); err != nil {
+		return err
+	}
+	if admin.TOTPSecret == "" {
+		return nil
+	}
+	step, valid := verifyTOTP(admin.TOTPSecret, code, s.now())
+	if !valid {
+		return ErrInvalidTOTP
+	}
+	ok, err := s.store.ConsumeTOTP(ctx, admin, step)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrInvalidTOTP
+	}
+	return s.store.SetAdminTOTP(ctx, admin, "", -1, hashToken(keepToken))
 }
 
 // SessionInfo is a session as shown to its owner. ID is the stored hash of
@@ -201,7 +221,7 @@ func (s *Service) RevokeOtherSessions(ctx context.Context, adminID int64, curren
 }
 
 // CreateSession returns a new opaque token; only its hash is persisted.
-func (s *Service) CreateSession(ctx context.Context, adminID int64, ip, userAgent string) (string, error) {
+func (s *Service) CreateSession(ctx context.Context, admin store.Admin, ip, userAgent string) (string, error) {
 	token := rand.Text() + rand.Text() // 2 x 128 bits
 	now := s.now()
 	if len(userAgent) > 256 {
@@ -209,12 +229,12 @@ func (s *Service) CreateSession(ctx context.Context, adminID int64, ip, userAgen
 	}
 	err := s.store.CreateSession(ctx, store.Session{
 		TokenHash: hashToken(token),
-		AdminID:   adminID,
+		AdminID:   admin.ID,
 		CreatedAt: now,
 		ExpiresAt: now.Add(SessionTTL),
 		IP:        ip,
 		UserAgent: userAgent,
-	})
+	}, admin.AuthVersion)
 	return token, err
 }
 
@@ -222,17 +242,7 @@ func (s *Service) Authenticate(ctx context.Context, token string) (store.Admin, 
 	if token == "" || len(token) > 128 {
 		return store.Admin{}, ErrUnauthenticated
 	}
-	sess, err := s.store.SessionByHash(ctx, hashToken(token))
-	if errors.Is(err, store.ErrNotFound) {
-		return store.Admin{}, ErrUnauthenticated
-	}
-	if err != nil {
-		return store.Admin{}, err
-	}
-	if !s.now().Before(sess.ExpiresAt) {
-		return store.Admin{}, ErrUnauthenticated
-	}
-	admin, err := s.store.AdminByID(ctx, sess.AdminID)
+	admin, err := s.store.AdminBySession(ctx, hashToken(token), s.now())
 	if errors.Is(err, store.ErrNotFound) {
 		return store.Admin{}, ErrUnauthenticated
 	}
@@ -269,16 +279,7 @@ func (s *Service) ResetPassword(ctx context.Context, username, password string, 
 	if err != nil {
 		return err
 	}
-	if err := s.store.SetAdminPassword(ctx, admin.ID, HashPassword(password)); err != nil {
-		return err
-	}
-	if disableTOTP {
-		if err := s.store.SetAdminTOTP(ctx, admin.ID, ""); err != nil {
-			return err
-		}
-	}
-	_, err = s.store.DeleteOtherSessions(ctx, admin.ID, "")
-	return err
+	return s.store.ChangeAdminPassword(ctx, admin, HashPassword(password), "", disableTOTP)
 }
 
 // Admins lists admin usernames.

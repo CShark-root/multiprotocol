@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,6 +30,41 @@ func TestPeriodStart(t *testing.T) {
 	sunday := time.Date(2026, 11, 8, 23, 0, 0, 0, time.Local)
 	if got, _ := PeriodStart(sunday, "week"); got.Day() != 2 {
 		t.Errorf("Sunday belongs to the week starting Monday the 2nd, got %v", got)
+	}
+}
+
+func TestConcurrentRenewals(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "panel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	s := NewUsers(st, nil)
+	s.now = func() time.Time { return now }
+	u, err := st.CreateUser(ctx, store.UserFields{Name: "user"}, "token", "uuid", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.Extend(ctx, 0, u.ID, 1); err != nil || got.ExpireAt != nil {
+		t.Fatalf("unlimited user changed: %v", err)
+	}
+	if err := st.SetExpire(ctx, u.ID, &now, now); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Go(func() {
+			if _, err := s.Extend(ctx, 0, u.ID, 1); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	got, err := st.GetUser(ctx, u.ID)
+	if err != nil || got.ExpireAt == nil || !got.ExpireAt.Equal(now.AddDate(0, 0, 12)) {
+		t.Fatalf("lost renewal: %v, %v", got.ExpireAt, err)
 	}
 }
 

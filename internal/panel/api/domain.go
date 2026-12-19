@@ -11,6 +11,7 @@ import (
 )
 
 type certDTO struct {
+	Active   bool      `json:"active"`
 	Domain   string    `json:"domain"`
 	NotAfter time.Time `json:"notAfter"`
 	Issuer   string    `json:"issuer"`
@@ -40,7 +41,7 @@ func (s *server) domainDTO(r *http.Request) (domainDTO, error) {
 		Status: s.Domains.Status(r.Context()), PublicHost: s.PublicHost, Terms: domain.TermsURL,
 	}
 	if c := s.Domains.Cert(); c != nil {
-		out.Cert = &certDTO{Domain: c.Domain, NotAfter: c.NotAfter, Issuer: c.Issuer, Staging: isStaging(c.Issuer)}
+		out.Cert = &certDTO{Active: s.Domains.CertFor(d.Domain()) == c, Domain: c.Domain, NotAfter: c.NotAfter, Issuer: c.Issuer, Staging: isStaging(c.Issuer)}
 	}
 	return out, nil
 }
@@ -92,13 +93,13 @@ func (s *server) issueCert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	admin := adminFrom(r.Context()).ID
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	s.RunTask(func(parent context.Context) {
+		ctx, cancel := context.WithTimeout(parent, 10*time.Minute)
 		defer cancel()
 		if _, err := s.Domains.Issue(ctx, admin); err != nil {
 			s.Logger.Warn("certificate issuance failed", "err", err)
 		}
-	}()
+	})
 	writeJSON(w, http.StatusAccepted, map[string]bool{"started": true})
 }
 

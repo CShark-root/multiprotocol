@@ -20,13 +20,16 @@ import (
 var migrations embed.FS
 
 var (
-	ErrNotFound = errors.New("not found")
-	ErrConflict = errors.New("conflict")
+	ErrNotFound    = errors.New("not found")
+	ErrConflict    = errors.New("conflict")
+	ErrExpiryRange = errors.New("expiry outside supported range")
 )
 
 type Store struct {
-	db     *sql.DB
-	cipher *secretCipher
+	quotaReached chan struct{}
+	db           *sql.DB
+	snapshots    *sql.DB
+	cipher       *secretCipher
 }
 
 func Open(ctx context.Context, path string) (*Store, error) {
@@ -42,7 +45,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	// One connection: SQLite has a single writer anyway, and at our scale
 	// serialising access is simpler than handling SQLITE_BUSY.
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db, cipher: secret}
+	s := &Store{db: db, cipher: secret, quotaReached: make(chan struct{}, 1)}
 	if err := s.migrate(ctx); err != nil {
 		db.Close()
 		return nil, err
@@ -62,10 +65,26 @@ func Open(ctx context.Context, path string) (*Store, error) {
 			return nil, fmt.Errorf("clear plaintext WAL: %w", err)
 		}
 	}
+	// VACUUM INTO reads a committed WAL snapshot. Keep its long reads off
+	// the single application connection, and serialize simultaneous backups.
+	if path != ":memory:" && path != "" {
+		s.snapshots, err = sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)")
+		if err != nil {
+			db.Close()
+			return nil, fmt.Errorf("open snapshot pool: %w", err)
+		}
+		s.snapshots.SetMaxOpenConns(1)
+		s.snapshots.SetMaxIdleConns(0)
+	}
 	return s, nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	if s.snapshots != nil {
+		return errors.Join(s.snapshots.Close(), s.db.Close())
+	}
+	return s.db.Close()
+}
 
 func (s *Store) migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -118,8 +137,8 @@ func (s *Store) inTx(ctx context.Context, fn func(*sql.Tx) error) error {
 	if err != nil {
 		return err
 	}
+	defer tx.Rollback()
 	if err := fn(tx); err != nil {
-		tx.Rollback()
 		return err
 	}
 	return tx.Commit()
@@ -141,6 +160,10 @@ func fromUnix(v int64) time.Time { return time.Unix(v, 0).UTC() }
 // Snapshot writes a consistent copy of the database to path (which must
 // not exist) while the panel keeps running.
 func (s *Store) Snapshot(ctx context.Context, path string) error {
-	_, err := s.db.ExecContext(ctx, `VACUUM INTO ?`, path)
+	db := s.snapshots
+	if db == nil {
+		db = s.db
+	}
+	_, err := db.ExecContext(ctx, `VACUUM INTO ?`, path)
 	return err
 }

@@ -26,9 +26,9 @@ const (
 func MihomoConfig(inbounds []store.Inbound, u store.User, host, client string) ([]byte, error) {
 	var proxies []any
 	var names []string
-	seen := map[string]int{}
+	seen := profileNames{groupProxy: true, groupAuto: true, "DIRECT": true, "REJECT": true, "GLOBAL": true, "PASS": true, "REJECT-DROP": true, "COMPATIBLE": true}
 	for _, ib := range inbounds {
-		if !ib.Enabled {
+		if !ib.Enabled || !usable(ib) {
 			continue
 		}
 		p := mihomoProxy(ib, u, host)
@@ -36,15 +36,7 @@ func MihomoConfig(inbounds []store.Inbound, u store.User, host, client string) (
 			continue
 		}
 		// Имена в Mihomo должны быть уникальными.
-		name := p["name"].(string)
-		base := name
-		for n := 2; seen[name] > 0; n++ {
-			name = base + " " + strconv.Itoa(n)
-		}
-		seen[name]++
-		if name != base {
-			seen[base]++
-		}
+		name := seen.take(ib.Remark, false)
 		p["name"] = name
 		proxies = append(proxies, p)
 		names = append(names, name)
@@ -54,7 +46,7 @@ func MihomoConfig(inbounds []store.Inbound, u store.User, host, client string) (
 		map[string]any{"name": groupAuto, "type": "url-test", "proxies": names, "url": "https://www.gstatic.com/generate_204", "interval": 180, "tolerance": 100},
 	}
 	if len(names) == 0 {
-		groups = []any{map[string]any{"name": groupProxy, "type": "select", "proxies": []string{"DIRECT"}}}
+		return nil, ErrNoCompatibleInbound
 	}
 	cfg := map[string]any{
 		"mixed-port":     7890,
@@ -109,8 +101,12 @@ func mihomoProxy(ib store.Inbound, u store.User, host string) map[string]any {
 	}
 	reality := func() {
 		r := s.Reality
-		p["tls"] = true
-		p["servername"] = r.ServerNames[0]
+		if ib.Protocol == "trojan" {
+			p["sni"] = r.ServerNames[0]
+		} else {
+			p["tls"] = true
+			p["servername"] = r.ServerNames[0]
+		}
 		// Xray 26.9.8+ требует в рукопожатии Reality ключ X25519MLKEM768. Mihomo
 		// шлёт его только с этой опцией и только с отпечатком chrome (проверено
 		// на VM: firefox, safari, edge не проходят). Отпечаток — выбор клиента,
@@ -120,6 +116,10 @@ func mihomoProxy(ib store.Inbound, u store.User, host string) map[string]any {
 	}
 	switch ib.Protocol {
 	case "vless", "trojan", "vless-sb":
+		// Mihomo 1.19.35 accepts this configuration but dials raw Trojan.
+		if ib.Protocol == "trojan" && ib.Transport == "xhttp" {
+			return nil
+		}
 		// Поля — как у самого Mihomo, когда он разбирает нашу ссылку vless://
 		// (с ней FlClash работает на VPS).
 		if s.Reality == nil {

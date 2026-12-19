@@ -44,6 +44,53 @@ func TestUserButtonMarks(t *testing.T) {
 	}
 }
 
+func TestRateWindowIncludesIntermediatePolls(t *testing.T) {
+	now := time.Now()
+	s := &Syncer{lastSampleAt: now, now: func() time.Time { return now }}
+	for i := 1; i <= 3; i++ {
+		now = now.Add(time.Second)
+		amounts := map[int64]store.TrafficAmount{1: {Up: int64(i) * 10, Down: 9}}
+		s.sampleRates(amounts, now, i == 3)
+		if amounts[1].Down != 9 {
+			t.Fatal("billing sample mutated")
+		}
+	}
+	if got := s.Rates()[1]; got.UpBps != 20 || got.DownBps != 9 {
+		t.Fatalf("incomplete sample: %+v", got)
+	}
+	now = now.Add(time.Second)
+	s.sampleRates(nil, now, true)
+	if len(s.Rates()) != 0 {
+		t.Fatal("intermediate traffic counted twice")
+	}
+}
+
+func TestRemoteRateIndependentOfLocalPoll(t *testing.T) {
+	now := time.Now()
+	clock := func() time.Time { return now }
+	nodes := NewNodes(nil, nil, "", nil)
+	nodes.now = clock
+	state := nodes.state(1)
+	state.sampleRates(nil, now.Add(-5*time.Second))
+	state.sampleRates([]agent.TrafficDelta{{Email: "u1", Up: 3}, {Email: "u1", Up: 2}}, now)
+	s := &Syncer{nodes: nodes, now: clock, lastSampleAt: now.Add(-time.Second)}
+	s.updateRates(map[int64]store.TrafficAmount{1: {Up: 10}}, now)
+	for range 2 {
+		if got := s.Rates()[1].UpBps; got != 11 {
+			t.Fatalf("combined rate %d", got)
+		}
+	}
+	now = now.Add(16 * time.Second)
+	if got := s.Rates()[1].UpBps; got != 1 {
+		t.Fatalf("remote rate lost with local timeout: %d", got)
+	}
+	now = now.Add(6 * time.Minute)
+	state.sampleRates(nil, now)
+	if len(s.Rates()) != 0 {
+		t.Fatal("reconnection revived stale rate")
+	}
+}
+
 func TestNodeRatesUseReportInterval(t *testing.T) {
 	deltas := []agent.TrafficDelta{{Email: "u1", Up: 125, Down: 500}, {Email: "u1", Up: 125, Down: 500}}
 	rate := calculateNodeRates(deltas, 25)["u1"]

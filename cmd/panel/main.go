@@ -26,6 +26,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -100,6 +101,19 @@ func serve(args []string) int {
 		log.Error("create data dir", "err", err)
 		return 1
 	}
+	if err := backup.Recover(*dataDir); err != nil {
+		log.Error("recover interrupted restore", "err", err)
+		return 1
+	}
+	if !*dev {
+		if err := backup.ApplyWeb(*dataDir); err != nil {
+			log.Error("web restore failed", "err", err)
+			if err := backup.Recover(*dataDir); err != nil {
+				log.Error("restore rollback failed", "err", err)
+				return 1
+			}
+		}
+	}
 	cfg, created, err := config.LoadOrCreate(*dataDir)
 	if err != nil {
 		log.Error("load config", "err", err)
@@ -136,25 +150,34 @@ func serve(args []string) int {
 	// journal shown in the UI.
 	hub := journal.NewHub(st)
 	hubDone := make(chan struct{})
-	go func() { hub.Run(ctx); close(hubDone) }()
-	defer func() { stop(); <-hubDone }() // flush the last batch before the store closes
+	journalCtx, finishJournal := context.WithCancel(context.Background())
+	go func() { hub.Run(journalCtx); close(hubDone) }()
+	defer func() { finishJournal(); <-hubDone }() // flush after workers and cores stop
 	log = slog.New(hub.Handler(log.Handler()))
 	slog.SetDefault(log)
 	events := service.NewEvents(st)
+	notifier := service.NewNotifier(st, events, *dataDir, cfg.PublicHost, log)
 
 	authSvc := auth.NewService(st)
+	if !*dev && os.Getenv("INVOCATION_ID") != "" {
+		needed, e := authSvc.SetupRequired(ctx)
+		if e != nil {
+			log.Error("check setup", "err", e)
+			return 1
+		}
+		if e = backup.InitSetupCode(*dataDir, needed); e != nil {
+			log.Warn("migration code unavailable", "err", e)
+		}
+	}
 	domains := service.NewDomains(st, events, *dataDir, log)
 	var localAgent *agent.Agent
-	var syncer *service.Syncer
-	changed := func() {}
+	var restartCores func() error
 	geoDir := filepath.Join(*dataDir, "geo")
 	if err := geo.Seed(geoDir, filepath.Dir(*xrayBin)); err != nil {
 		log.Warn("no geo databases yet; they will be downloaded", "err", err)
 	}
-	var routingSvc *service.Routing
 	var coreUpdater *service.CoreUpdater
-	var nodesSvc *service.Nodes
-	if *xrayAPI == "auto" {
+	if !*noAgent && *xrayAPI == "auto" {
 		// A fixed port would clash with other Xray installs on the same
 		// machine (3x-ui uses 62789); the API is only ever reached locally.
 		addr, err := freeLoopback()
@@ -170,10 +193,42 @@ func serve(args []string) int {
 		sb := singbox.New(*singboxBin, filepath.Join(*dataDir, "sing-box"), log)
 		localAgent = agent.New(xr, hy, sb, sniproxy.New(log))
 		defer localAgent.Stop()
-		syncer = service.NewSyncer(st, localAgent, events, *xrayAPI, log)
-		changed = syncer.Trigger
-		routingSvc = service.NewRouting(st, events, geoDir, changed, localAgent.RestartCores, log)
-		syncer.SetRouting(routingSvc)
+		restartCores = localAgent.RestartCores
+	}
+	var workers sync.WaitGroup
+	var admission sync.Mutex
+	run := func(task func(context.Context)) {
+		admission.Lock()
+		defer admission.Unlock()
+		if ctx.Err() != nil {
+			return
+		}
+		workers.Go(func() { task(ctx) })
+	}
+	defer func() {
+		// A handler may still be unwinding after an HTTP shutdown timeout.
+		admission.Lock()
+		stop()
+		admission.Unlock()
+		workers.Wait()
+	}()
+	syncer := service.NewSyncer(st, localAgent, events, *xrayAPI, log)
+	localTraffic, err := st.LocalTraffic(ctx, *dataDir)
+	if err != nil {
+		log.Warn("load pending local traffic", "err", err)
+	}
+	syncer.SetLocalTraffic(localTraffic)
+	changed := syncer.Trigger
+	routingSvc := service.NewRouting(st, events, geoDir, changed, restartCores, log)
+	syncer.SetRouting(routingSvc)
+	nodesSvc := service.NewNodes(st, events, *dataDir, log)
+	nodesSvc.SetChanged(changed)
+	syncer.SetNodes(nodesSvc)
+	syncer.SetMainHost(cfg.PublicHost)
+	_, portStr, _ := net.SplitHostPort(cfg.Listen)
+	panelPort, _ := strconv.Atoi(portStr)
+	syncer.SetPanelPort(panelPort)
+	if localAgent != nil {
 		if !*dev && runtime.GOOS == "linux" {
 			nh := nethelper.NewClient(nethelper.Socket)
 			syncer.SetHops(nh)
@@ -182,22 +237,16 @@ func serve(args []string) int {
 		if a := amneziaClient(*dev); a != nil {
 			syncer.SetAmnezia(a)
 		}
-		nodesSvc = service.NewNodes(st, events, *dataDir, log)
-		nodesSvc.SetChanged(syncer.Trigger)
-		syncer.SetNodes(nodesSvc)
-		syncer.SetMainHost(cfg.PublicHost)
-		go nodesSvc.RunWatch(ctx)
-		go syncer.Run(ctx)
-		go routingSvc.RunGeoUpdates(ctx)
-		go routingSvc.RunWarpWatch(ctx, func() error { return localAgent.RestartCore("xray") })
+		run(func(ctx context.Context) {
+			routingSvc.RunWarpWatch(ctx, func() error { return localAgent.RestartCore("xray") })
+		})
 		coreUpdater = service.NewCoreUpdater(st, events, localAgent.Health, *dataDir, log)
-		go coreUpdater.Run(ctx)
-	} else {
-		routingSvc = service.NewRouting(st, events, geoDir, nil, nil, log)
+		run(coreUpdater.Run)
 	}
+	run(nodesSvc.RunWatch)
+	run(syncer.Run)
+	run(routingSvc.RunGeoUpdates)
 
-	_, portStr, _ := net.SplitHostPort(cfg.Listen)
-	panelPort, _ := strconv.Atoi(portStr)
 	scheme := "https"
 	if *dev {
 		scheme = "http"
@@ -223,20 +272,22 @@ func serve(args []string) int {
 			log.Warn("apply domain certificate to inbounds", "err", err)
 		}
 	})
-	go domains.Run(ctx)
+	run(domains.Run)
 	amneziaRO := amneziaClient(*dev)
-	go service.WatchAmnezia(ctx, amneziaRO, events)
-	notifier := service.NewNotifier(st, events, *dataDir, cfg.PublicHost, log)
-	go notifier.Run(ctx)
+	run(func(ctx context.Context) { service.WatchAmnezia(ctx, amneziaRO, events) })
+	run(notifier.Run)
 	billingSvc := service.NewBilling(st, events, log)
-	go billingSvc.Run(ctx)
+	run(billingSvc.Run)
 	usersSvc := service.NewUsers(st, changed)
-	go service.NewBot(service.BotDeps{
+	bot := service.NewBot(service.BotDeps{
 		Notifier: notifier, Users: usersSvc, Store: st, Agent: localAgent, Nodes: nodesSvc, Routing: routingSvc, Billing: billingSvc,
 		Amnezia: amneziaRO, Reboot: rebootFunc(*dev), DataDir: *dataDir, SubBase: subBase, Log: log,
-	}).Run(ctx)
+	})
+	run(bot.Run)
 
 	handler := api.New(api.Deps{
+		Stopping:   ctx.Done(),
+		RunTask:    run,
 		BasePath:   cfg.BasePath,
 		Auth:       authSvc,
 		Users:      usersSvc,
@@ -255,7 +306,7 @@ func serve(args []string) int {
 		Billing:    billingSvc,
 		CertPin:    certPin(*dev, *dataDir, cfg),
 		Reboot:     rebootFunc(*dev),
-		Panel:      api.PanelConfig{DataDir: *dataDir, Current: stored, Restart: restart},
+		Panel:      api.PanelConfig{DataDir: *dataDir, Current: stored, Restart: restart, WebRestore: !*dev && os.Getenv("INVOCATION_ID") != ""},
 		Agent:      localAgent,
 		Web:        web.Files(),
 		Logger:     log,
@@ -284,6 +335,7 @@ func serve(args []string) int {
 		log.Error("listen", "addr", cfg.Listen, "err", err)
 		return 1
 	}
+	defer raw.Close()
 	var ln net.Listener
 	if *dev {
 		if host, _, _ := net.SplitHostPort(cfg.Listen); !net.ParseIP(host).IsLoopback() {
@@ -332,17 +384,19 @@ func serve(args []string) int {
 		}()
 	}
 
-	go pruneSessions(ctx, authSvc, log)
+	run(func(ctx context.Context) { pruneSessions(ctx, authSvc, log) })
+	drained := make(chan struct{})
 	go func() {
+		defer close(drained)
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		srv.Shutdown(shutdownCtx)
-		if lanSrv != nil {
-			lanSrv.Shutdown(shutdownCtx)
-		}
+		drainServers(shutdownCtx, log, srv, lanSrv)
 	}()
-	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	err = srv.Serve(ln)
+	stop()
+	<-drained
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Error("serve", "err", err)
 		return 1
 	}
@@ -350,6 +404,22 @@ func serve(args []string) int {
 		return exitRestart
 	}
 	return 0
+}
+
+func drainServers(ctx context.Context, log *slog.Logger, servers ...*http.Server) {
+	var wg sync.WaitGroup
+	for _, srv := range servers {
+		if srv == nil {
+			continue
+		}
+		wg.Go(func() {
+			if err := srv.Shutdown(ctx); err != nil {
+				log.Warn("forcing HTTP shutdown", "err", err)
+				_ = srv.Close()
+			}
+		})
+	}
+	wg.Wait()
 }
 
 // exitRestart is a non-zero exit code so systemd's Restart=on-failure brings
@@ -414,6 +484,9 @@ func showURL(args []string) int {
 		fingerprint = tlsutil.Fingerprint(cert)
 	}
 	printURLs(os.Stdout, cfg, fingerprint)
+	if code := backup.SetupCode(*dataDir); code != "" {
+		fmt.Println("Код переноса из резервной копии / Migration code:", code)
+	}
 	return 0
 }
 

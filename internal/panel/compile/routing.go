@@ -190,6 +190,9 @@ func (rt Routing) ForServer(self, selfHost string, hostOf func(server string) st
 	out.Cascades = nil
 	for _, e := range rt.Exits {
 		tag := routing.OutTag(e.ID)
+		if e.Cascade == nil {
+			continue
+		}
 		if e.Server == self {
 			direct[tag] = true
 			out.Cascades = append(out.Cascades, e)
@@ -198,23 +201,38 @@ func (rt Routing) ForServer(self, selfHost string, hostOf func(server string) st
 		host := hostOf(e.Server)
 		p, err := outbound.Parse(CascadeLink(*e.Cascade, host))
 		if host == "" || err != nil {
-			direct[tag] = true // адрес сервера неизвестен — лучше напрямую, чем в никуда
 			continue
 		}
 		out.Custom = append(out.Custom, Custom{Tag: tag, Out: p, Bridge: e.Bridge})
 	}
-	if len(direct) == 0 {
-		return out
+	resolve := func(name string) string {
+		if direct[outTag(name)] {
+			return routing.Direct
+		}
+		if strings.HasPrefix(name, routing.OutPrefix) && out.custom(outTag(name)) == nil {
+			return routing.Block
+		}
+		return name
 	}
-	if direct[outTag(out.Final)] {
-		out.Final = routing.Direct
-	}
+	out.Final = resolve(out.Final)
 	out.Rules = make([]routing.Final, len(rt.Rules))
 	for i, r := range rt.Rules {
-		if direct[outTag(r.Outbound)] {
-			r.Outbound = routing.Direct
-		}
+		r.Outbound = resolve(r.Outbound)
 		out.Rules[i] = r
 	}
 	return out
+}
+
+// bridgeTarget translates a policy for cores that rely on Xray SOCKS bridges.
+func (rt Routing) bridgeTarget(name string, warp bool) string {
+	if name == routing.WARP && !warp {
+		return routing.Block
+	}
+	if strings.HasPrefix(name, routing.OutPrefix) {
+		if c := rt.custom(outTag(name)); c != nil && c.Bridge.Port > 0 {
+			return c.Tag
+		}
+		return routing.Block
+	}
+	return name
 }

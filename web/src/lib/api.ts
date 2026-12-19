@@ -43,7 +43,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 }
 
 export type Admin = { id: number; username: string }
-export type AuthState = { setupRequired: boolean; authenticated: boolean; admin?: Admin }
+export type AuthState = { setupRequired: boolean; migrationAvailable?: boolean; authenticated: boolean; admin?: Admin }
 
 export type UserStatus = 'active' | 'disabled' | 'expired' | 'limited' | 'throttled'
 export type ResetPeriod = 'none' | 'day' | 'week' | 'month'
@@ -116,7 +116,7 @@ export type WarpMode = 'off' | 'rules' | 'all'
 export type RoutingSettings = {
   presets: RoutingPresets
   rules: RoutingRule[]
-  warp: { mode: WarpMode; registered: boolean; warpPlus: boolean; address4?: string; address6?: string; endpoint?: string; registeredAt?: string }
+  warp: { mode: WarpMode; transport: 'wireguard' | 'masque'; registered: boolean; warpPlus: boolean; address4?: string; address6?: string; endpoint?: string; registeredAt?: string }
   dns: {
     upstream: string
     custom: string
@@ -146,7 +146,7 @@ export type DomainInfo = {
   ip: string
   staging: boolean
   status: { ipUpdatedAt: string; ipError: string; lastAttempt: string; lastError: string; progress: string }
-  cert: { domain: string; notAfter: string; issuer: string; staging: boolean } | null
+  cert: { domain: string; notAfter: string; issuer: string; staging: boolean; active: boolean } | null
   publicHost: string
   terms: string
 }
@@ -185,24 +185,27 @@ export type TelegramInfo = {
 
 export type CoreHealth = { name: string; installed: boolean; running: boolean; version: string; message?: string }
 
-export type Protocol = 'vless' | 'vless-sb' | 'trojan' | 'shadowsocks' | 'vmess' | 'hysteria2' | 'tuic' | 'anytls' | 'shadowtls'
-export type Transport = 'xhttp' | 'tcp' | 'grpc' | 'ws' | 'quic'
+export type Protocol = 'vless' | 'vless-sb' | 'trojan' | 'shadowsocks' | 'vmess' | 'hysteria2' | 'tuic' | 'anytls' | 'shadowtls' | 'masque' | 'masque-h2' | 'wireguard'
+export type Transport = 'xhttp' | 'tcp' | 'grpc' | 'ws' | 'quic' | 'udp'
 
 /** Client app families, by the core inside the app (see service.ClientApps). */
-export type AppFamily = 'xray' | 'mihomo' | 'singbox'
+export type AppFamily = 'xray' | 'mihomo' | 'singbox' | 'wireguard'
 
 /** What the wizard offers per protocol; mirrors the server's protocol registry. */
 export const protocolSpecs: Record<
   Protocol,
   { transports: Transport[]; core: 'xray' | 'hysteria' | 'singbox'; network: string; apps: AppFamily[] }
 > = {
-  vless: { transports: ['xhttp', 'tcp', 'grpc'], core: 'xray', network: 'tcp', apps: ['xray', 'mihomo'] },
+  vless: { transports: ['xhttp', 'tcp', 'grpc'], core: 'xray', network: 'tcp', apps: ['xray', 'mihomo', 'singbox'] },
   // VLESS + Reality на ядре sing-box: работает во всех трёх семействах приложений.
   'vless-sb': { transports: ['tcp'], core: 'singbox', network: 'tcp', apps: ['xray', 'mihomo', 'singbox'] },
-  trojan: { transports: ['tcp', 'xhttp', 'grpc'], core: 'xray', network: 'tcp', apps: ['xray', 'mihomo'] },
+  trojan: { transports: ['tcp', 'xhttp', 'grpc'], core: 'xray', network: 'tcp', apps: ['xray', 'mihomo', 'singbox'] },
   shadowsocks: { transports: ['tcp'], core: 'xray', network: 'tcp+udp', apps: ['xray', 'mihomo', 'singbox'] },
   vmess: { transports: ['ws', 'tcp'], core: 'xray', network: 'tcp', apps: ['xray', 'mihomo', 'singbox'] },
   hysteria2: { transports: ['quic'], core: 'hysteria', network: 'udp', apps: ['xray', 'mihomo', 'singbox'] },
+  wireguard: { transports: ['udp'], core: 'xray', network: 'udp', apps: ['wireguard'] },
+  masque: { transports: ['quic'], core: 'xray', network: 'udp', apps: ['xray'] },
+  'masque-h2': { transports: ['tcp'], core: 'xray', network: 'tcp', apps: ['xray'] },
   tuic: { transports: ['quic'], core: 'singbox', network: 'udp', apps: ['mihomo', 'singbox'] },
   anytls: { transports: ['tcp'], core: 'singbox', network: 'tcp', apps: ['mihomo', 'singbox'] },
   shadowtls: { transports: ['tcp'], core: 'singbox', network: 'tcp', apps: ['mihomo', 'singbox'] },
@@ -317,7 +320,7 @@ export type UserLinks = {
   clashUrl: string
   xrayUrl: string
   overLan: boolean
-  links: { inboundId: number; remark: string; protocol: Protocol; transport: Transport; apps: AppFamily[]; url: string; inSub: boolean }[]
+  links: { inboundId: number; remark: string; protocol: Protocol; transport: Transport; apps: AppFamily[]; url: string; inSub: boolean; wireguard?: string }[]
 }
 
 export type SystemInfo = {
@@ -416,7 +419,7 @@ export const api = {
     get: () => request<{ username: string; totpEnabled: boolean }>('GET', 'account'),
     changePassword: (current: string, next: string) => request<void>('POST', 'account/password', { current, next }),
     totpSetup: () => request<{ secret: string; uri: string }>('POST', 'account/totp/setup', {}),
-    totpEnable: (secret: string, code: string) => request<void>('POST', 'account/totp/enable', { secret, code }),
+    totpEnable: (secret: string, code: string, password: string) => request<void>('POST', 'account/totp/enable', { secret, code, password }),
     totpDisable: (password: string, code: string) => request<void>('POST', 'account/totp/disable', { password, code }),
     sessions: () => request<SessionInfo[]>('GET', 'account/sessions'),
     revokeSession: (id: string) => request<void>('DELETE', `account/sessions/${id}`),
@@ -480,6 +483,7 @@ export const api = {
     test: () => request<void>('POST', 'telegram/test', {}),
     backup: () => request<void>('POST', 'telegram/backup', {}),
   },
+  restoreStatus: () => request<{ enabled: boolean; status: string; at: number; totp: boolean }>('GET', 'system/restore'),
   restartCores: () => request<void>('POST', 'system/restart-cores', {}),
   reboot: (password: string) => request<{ rebooting: boolean }>('POST', 'system/reboot', { password }),
   online: () => request<OnlineEntry[]>('GET', 'online'),
@@ -493,9 +497,9 @@ export const api = {
         dns: s.dns,
         geo: s.geo,
         client: s.client,
-        outbounds: s.outbounds.map(({ id, name, link }) => ({ id, name, link: link ?? '' })),
+        outbounds: s.outbounds.map(({ id, name, link, server }) => ({ id, name, link: link ?? '', server })),
       }),
-    registerWarp: () => request<RoutingSettings>('POST', 'routing/warp', {}),
+    registerWarp: (transport: 'wireguard' | 'masque') => request<RoutingSettings>('POST', 'routing/warp', { transport }),
     warpLicense: (license: string) => request<RoutingSettings>('POST', 'routing/warp/license', { license }),
     deleteWarp: () => request<RoutingSettings>('DELETE', 'routing/warp'),
     history: () => request<{ at: string; changed: string[] }[]>('GET', 'routing/history'),
@@ -510,6 +514,7 @@ export const api = {
   users: {
     list: () => request<User[]>('GET', 'users'),
     create: (input: UserInput) => request<User>('POST', 'users', input),
+    setEnabled: (id: number, enabled: boolean) => request<User>('PUT', `users/${id}/enabled`, { enabled }),
     update: (id: number, input: UserInput) => request<User>('PUT', `users/${id}`, input),
     remove: (id: number) => request<void>('DELETE', `users/${id}`),
     links: (id: number) => request<UserLinks>('GET', `users/${id}/links`),

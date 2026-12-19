@@ -49,6 +49,7 @@ var ResetPeriods = []string{"none", "day", "week", "month"}
 var userNameRe = regexp.MustCompile(`^[\p{L}\p{N}_.-]{1,64}$`)
 
 type UserInput struct {
+	KeepEnabled        bool
 	Name               string
 	Note               string
 	Enabled            bool
@@ -66,6 +67,7 @@ var amneziaKeyRe = regexp.MustCompile(`^vpn://[A-Za-z0-9_=+/-]+$`)
 
 func (in UserInput) normalize() (store.UserFields, error) {
 	f := store.UserFields{
+		KeepEnabled:        in.KeepEnabled,
 		Name:               strings.TrimSpace(in.Name),
 		Note:               strings.TrimSpace(in.Note),
 		Enabled:            in.Enabled,
@@ -123,6 +125,9 @@ func (in UserInput) normalize() (store.UserFields, error) {
 	}
 	if in.ExpireAt != nil {
 		t := in.ExpireAt.UTC().Truncate(time.Second)
+		if t.Year() < 1 || t.Year() > 9999 {
+			return f, validate.Fail("expireAt", "expiry must be between years 1 and 9999 UTC")
+		}
 		f.ExpireAt = &t
 	}
 	return f, nil
@@ -182,7 +187,18 @@ func (s *Users) Update(ctx context.Context, adminID, id int64, in UserInput) (st
 	if err != nil {
 		return store.User{}, err
 	}
+	f.Enabled = u.Enabled
 	s.audit(ctx, adminID, "user.update", id, f)
+	s.changed()
+	return u, nil
+}
+
+func (s *Users) SetEnabled(ctx context.Context, adminID, id int64, enabled bool) (store.User, error) {
+	u, err := s.store.SetUserEnabled(ctx, id, enabled, s.now())
+	if err != nil {
+		return store.User{}, err
+	}
+	s.audit(ctx, adminID, "user.update", id, map[string]bool{"enabled": enabled})
 	s.changed()
 	return u, nil
 }
