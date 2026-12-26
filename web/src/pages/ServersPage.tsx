@@ -1,4 +1,6 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import { useLocation } from '@tanstack/react-router'
+import { versionAtLeast } from '@/lib/versions'
 import { useTranslation } from 'react-i18next'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowUpCircle, CreditCard, Info, KeyRound, Pencil, Plus, RefreshCw, Server, Trash2 } from 'lucide-react'
@@ -6,6 +8,7 @@ import { ApiError, api, extras, type ServerBilling, type ServerNode, type System
 import { formatBitrate, formatBytes, formatDuration, loadPercent } from '@/lib/utils'
 import { Badge, Button, Card, Dialog, EmptyState, Field, Input, PageHeader } from '@/components/ui'
 import { CopyButton } from '@/components/share'
+import { HistoryButton } from '@/components/ServerHistory'
 
 // Вкладка «Серверы»: этот сервер и другие наши серверы с агентом. Агент сам
 // приходит к этой панели за настройками, поэтому на узле не нужен открытый
@@ -18,6 +21,14 @@ export function ServersPage() {
   const [editing, setEditing] = useState<ServerNode | null>(null)
   const [removing, setRemoving] = useState<ServerNode | null>(null)
   const [command, setCommand] = useState<{ name: string; command: string } | null>(null)
+  const hash = useLocation({ select: (location) => location.hash })
+  const target = nodes.data?.find((n) => hash === `node-${n.id}`)?.id
+  useEffect(() => {
+    if (target === undefined) return
+    const card = document.getElementById(`node-${target}`)
+    card?.scrollIntoView({ block: 'center' })
+    card?.focus({ preventScroll: true })
+  }, [target])
 
   return (
     <>
@@ -122,6 +133,7 @@ function ThisServer({ system }: { system?: SystemInfo }) {
       <div className="flex flex-wrap items-center gap-2">
         <h2 className="font-semibold">{t('servers.thisServer')}</h2>
         <Badge tone="accent">{t('servers.main')}</Badge>
+        <HistoryButton />
       </div>
       <div className="mt-0.5 font-mono text-xs text-muted-foreground">
         {system?.publicHost}
@@ -131,18 +143,6 @@ function ThisServer({ system }: { system?: SystemInfo }) {
       <MainBilling />
     </Card>
   )
-}
-
-function versionAtLeast(current: string, reference: string) {
-  const parse = (value: string) => value.trim().match(/^\d+(?:\.\d+)*/)?.[0].split('.').map(Number)
-  const a = parse(current.replace(/^v/i, ''))
-  const b = parse(reference.replace(/^v/i, ''))
-  if (!a || !b) return false
-  for (let i = 0; i < Math.max(a.length, b.length); i++) {
-    const diff = (a[i] ?? 0) - (b[i] ?? 0)
-    if (diff !== 0) return diff > 0
-  }
-  return true
 }
 
 function NodeCard({ n, panelVersion, onEdit, onRemove, onToken }: { n: ServerNode; panelVersion?: string; onEdit: () => void; onRemove: () => void; onToken: (cmd: string) => void }) {
@@ -170,7 +170,8 @@ function NodeCard({ n, panelVersion, onEdit, onRemove, onToken }: { n: ServerNod
     <Badge tone="danger">{t('servers.offline')}</Badge>
   )
   return (
-    <Card>
+    <article id={`node-${n.id}`} tabIndex={-1} aria-label={n.name} className="scroll-mt-20 rounded-2xl target:ring-2 target:ring-ring">
+      <Card className="h-full">
       {askToken && (
         <Dialog open busy={token.isPending} onClose={() => setAskToken(false)} title={t('servers.tokenTitle', { name: n.name })}>
           <div className="space-y-4">
@@ -264,7 +265,10 @@ function NodeCard({ n, panelVersion, onEdit, onRemove, onToken }: { n: ServerNod
           {seen ? t('servers.lastSeen', { time: seen.toLocaleString(i18n.language) }) : t('servers.waitingText')}
         </p>
       )}
-      {n.online && <p className="mt-3 text-xs text-muted-foreground">{t('servers.usersNow', { count: n.users })}</p>}
+      {n.online && <p className="mt-3 text-xs text-muted-foreground">
+        {n.onlinePartial ? t('dashboard.partialOnline') : t('servers.usersNow', { count: n.users })}
+      </p>}
+      <div className="mt-3"><HistoryButton node={n.id} name={n.name} /></div>
       <BillingRow
         b={{ paidUntil: n.paidUntil, price: n.price }}
         onSave={async (date, price) => {
@@ -272,7 +276,8 @@ function NodeCard({ n, panelVersion, onEdit, onRemove, onToken }: { n: ServerNod
           qc.invalidateQueries({ queryKey: ['nodes'] })
         }}
       />
-    </Card>
+      </Card>
+    </article>
   )
 }
 

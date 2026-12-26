@@ -275,7 +275,7 @@ export function Ring({
   stroke = 10,
   children,
 }: {
-  segments: { value: number; color: string }[]
+  segments: { value: number; color: string; onSelect?: () => void }[]
   total: number
   size?: number
   stroke?: number
@@ -304,13 +304,15 @@ export function Ring({
                   strokeWidth={stroke}
                   strokeDasharray={`${dash} ${len - dash}`}
                   strokeDashoffset={-offset}
+                  onClick={s.onSelect}
+                  className={s.onSelect ? 'cursor-pointer hover:opacity-75' : undefined}
                 />
               )
               offset += dash
               return el
             })}
       </svg>
-      <div className="absolute inset-0 flex flex-col items-center justify-center text-center">{children}</div>
+      <div className="absolute flex flex-col items-center justify-center text-center" style={{ inset: stroke }}>{children}</div>
     </div>
   )
 }

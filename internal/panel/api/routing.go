@@ -258,12 +258,13 @@ func (s *server) checkOutbound(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) routingHistory(w http.ResponseWriter, r *http.Request) {
 	type item struct {
+		ID      string    `json:"id"`
 		At      time.Time `json:"at"`
 		Changed []string  `json:"changed"`
 	}
 	out := []item{}
 	for _, v := range s.Routing.History(r.Context()) {
-		out = append(out, item{At: v.At, Changed: v.Changed})
+		out = append(out, item{ID: v.ID(), At: v.At, Changed: v.Changed})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -274,7 +275,11 @@ func (s *server) routingRollback(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_index", "bad version")
 		return
 	}
-	st, err := s.Routing.Rollback(r.Context(), adminFrom(r.Context()).ID, i)
+	st, err := s.Routing.Rollback(r.Context(), adminFrom(r.Context()).ID, i, r.URL.Query().Get("id"))
+	if errors.Is(err, service.ErrHistoryChanged) {
+		writeError(w, http.StatusConflict, "history_changed", "Reload the routing history and select a version again.")
+		return
+	}
 	if err != nil {
 		s.handleError(w, r, err)
 		return

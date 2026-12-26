@@ -64,6 +64,7 @@ type server struct {
 	loginLimiter *rateLimiter
 	onlineCache  *onlineCache
 	nodeLimiter  *rateLimiter
+	dnsLimiter   *rateLimiter
 	restoring    atomic.Bool
 }
 
@@ -76,6 +77,7 @@ func New(d Deps) http.Handler {
 	}
 	s := &server{Deps: d, prefix: "/" + d.BasePath, loginLimiter: newRateLimiter(10, time.Minute), onlineCache: &onlineCache{}, nodeLimiter: newRateLimiter(30, time.Minute)}
 
+	s.dnsLimiter = newRateLimiter(12, time.Minute)
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
 	r.Use(s.securityHeaders)
@@ -102,6 +104,7 @@ func New(d Deps) http.Handler {
 			r.Group(func(r chi.Router) {
 				r.Use(s.requireAdmin)
 				r.Get("/system", s.system)
+				r.Get("/system/history", s.serverHistory)
 				r.Post("/system/restart-cores", s.restartCores)
 				r.With(s.limitLogin).Post("/system/reboot", s.rebootServer)
 				r.With(s.limitLogin).Post("/system/backup", s.downloadBackup)
@@ -157,8 +160,10 @@ func New(d Deps) http.Handler {
 				r.Post("/domain/issue", s.issueCert)
 				r.Delete("/domain", s.deleteDomain)
 				r.Route("/routing", func(r chi.Router) {
+					r.Post("/dns/check", s.checkDNS)
 					r.Get("/", s.getRouting)
 					r.Put("/", s.saveRouting)
+					r.Post("/preview", s.previewRouting)
 					r.Post("/warp", s.registerWarp)
 					r.Post("/warp/license", s.warpLicense)
 					r.Post("/warp/check", s.checkWarp)
@@ -171,6 +176,7 @@ func New(d Deps) http.Handler {
 					r.Post("/history/{i}/restore", s.routingRollback)
 				})
 				r.Get("/stats/traffic", s.trafficStats)
+				r.Get("/stats/traffic/minutes", s.trafficMinutes)
 				r.Get("/account", s.account)
 				r.With(s.limitLogin).Post("/account/password", s.changePassword)
 				r.Post("/account/totp/setup", s.totpSetup)

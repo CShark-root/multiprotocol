@@ -299,9 +299,17 @@ type MinuteTraffic struct {
 }
 
 // TrafficByMinute returns minute buckets in [from, end), in Unix seconds.
+// As for TrafficByDay, userID 0 includes all users and archived traffic.
 func (s *Store) TrafficByMinute(ctx context.Context, userID, from, end int64) ([]MinuteTraffic, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT minute, up, down FROM traffic_minutes
-		WHERE user_id = ? AND minute >= ? AND minute < ? ORDER BY minute`, userID, from, end)
+	q := `SELECT minute, up, down FROM traffic_minutes
+		WHERE user_id = ? AND minute >= ? AND minute < ? ORDER BY minute`
+	args := []any{userID, from, end}
+	if userID == 0 {
+		q = `SELECT minute, SUM(up), SUM(down) FROM traffic_minutes
+			WHERE minute >= ? AND minute < ? GROUP BY minute ORDER BY minute`
+		args = []any{from, end}
+	}
+	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}

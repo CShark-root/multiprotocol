@@ -61,7 +61,10 @@ const usersRoute = createRoute({
   path: '/users',
   component: UsersPage,
   // ?user=7 открывает карточку пользователя (из быстрого поиска).
-  validateSearch: (s: Record<string, unknown>): { user?: number } => ({ user: Number(s.user) > 0 ? Number(s.user) : undefined }),
+  validateSearch: (s: Record<string, unknown>): { user?: number; status?: string } => ({
+    user: Number(s.user) > 0 ? Number(s.user) : undefined,
+    status: typeof s.status === 'string' && ['online', 'active', 'throttled', 'limited', 'expired', 'disabled'].includes(s.status) ? s.status : undefined,
+  }),
 })
 const inboundsRoute = createRoute({ getParentRoute: () => appRoute, path: '/inbounds', component: InboundsPage })
 const logsRoute = createRoute({ getParentRoute: () => appRoute, path: '/logs', component: LogsPage })

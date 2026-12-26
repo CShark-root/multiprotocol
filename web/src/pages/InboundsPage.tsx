@@ -79,6 +79,8 @@ export function InboundsPage() {
   const qc = useQueryClient()
   const kindLabel = useKindLabel()
   const inbounds = useQuery({ queryKey: ['inbounds'], queryFn: api.inbounds.list })
+  const [viewing, setViewing] = useState<number | null>(null)
+  const details = inbounds.data?.find((ib) => ib.id === viewing)
   const [editing, setEditing] = useState<Inbound | 'new' | null>(null)
   const [deleting, setDeleting] = useState<Inbound | null>(null)
   const [removingKit, setRemovingKit] = useState(false)
@@ -147,34 +149,69 @@ export function InboundsPage() {
       ) : (
         <div className="mt-1 grid gap-4 md:grid-cols-2 xl:grid-cols-3">
           {inbounds.data.map((ib) => (
-            <Card key={ib.id} className={cn('min-w-0', !ib.enabled && 'opacity-70')}>
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="truncate font-semibold">{ib.remark}</div>
-                  <div className="mt-1.5 flex flex-wrap gap-1.5">
-                    <Badge tone="accent">{kindLabel(ib.protocol, ib.transport)}</Badge>
-                    <Badge tone="muted">{t('inbounds.portLabel', { network: ib.network.toUpperCase(), port: ib.port })}</Badge>
-                    {ib.obfs && <Badge tone="muted">salamander</Badge>}
-                    {ib.protocol === 'vmess' && <Badge tone="warning">{t('inbounds.weak')}</Badge>}
-                    {ib.testKit && <Badge tone="muted">{t('inbounds.testBadge')}</Badge>}
+            <Card key={ib.id} className={cn('min-w-0 p-0', !ib.enabled && 'opacity-70')}>
+              <div
+                className="group h-full cursor-pointer p-5 hover:bg-muted/30"
+                onClick={(event) => {
+                  if (!(event.target instanceof Element) || event.target.closest('button, a') || window.getSelection()?.toString()) return
+                  setViewing(ib.id)
+                }}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <button
+                      type="button"
+                      aria-haspopup="dialog"
+                      aria-label={t('inbounds.details', { name: ib.remark })}
+                      className="block max-w-full cursor-pointer truncate text-left font-semibold underline-offset-4 group-hover:underline focus-visible:underline"
+                      onClick={() => setViewing(ib.id)}
+                    >
+                      {ib.remark}
+                    </button>
+                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      <Badge tone="accent">{kindLabel(ib.protocol, ib.transport)}</Badge>
+                      <Badge tone="muted">{t('inbounds.portLabel', { network: ib.network.toUpperCase(), port: ib.port })}</Badge>
+                      {ib.obfs && <Badge tone="muted">salamander</Badge>}
+                      {ib.protocol === 'vmess' && <Badge tone="warning">{t('inbounds.weak')}</Badge>}
+                      {ib.testKit && <Badge tone="muted">{t('inbounds.testBadge')}</Badge>}
+                    </div>
                   </div>
+                  <Switch checked={ib.enabled} label={`${ib.remark} · ${t('inbounds.enabled')}`} disabled={toggle.isPending} onChange={() => toggle.mutate(ib)} />
                 </div>
-                <Switch checked={ib.enabled} label={t('inbounds.enabled')} disabled={toggle.isPending} onChange={() => toggle.mutate(ib)} />
-              </div>
-              <InboundFacts ib={ib} />
-              <div className="mt-4 flex justify-end gap-1">
-                <Button variant="ghost" size="sm" onClick={() => setEditing(ib)}>
-                  <Pencil className="h-4 w-4" />
-                  {t('common.edit')}
-                </Button>
-                <Button variant="ghost" size="sm" onClick={() => { remove.reset(); setDeleting(ib) }}>
-                  <Trash2 className="h-4 w-4" />
-                  {t('common.delete')}
-                </Button>
+                <InboundFacts ib={ib} />
+                <div className="mt-4 flex flex-wrap justify-end gap-1">
+                  <Button variant="ghost" size="sm" onClick={() => setEditing(ib)}>
+                    <Pencil className="h-4 w-4" />
+                    {t('common.edit')}
+                  </Button>
+                  <Button variant="ghost" size="sm" onClick={() => { remove.reset(); setDeleting(ib) }}>
+                    <Trash2 className="h-4 w-4" />
+                    {t('common.delete')}
+                  </Button>
+                </div>
               </div>
             </Card>
           ))}
         </div>
+      )}
+
+      {details && (
+        <Dialog open title={details.remark} onClose={() => setViewing(null)}>
+          <div className="max-h-[70vh] overflow-y-auto">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge tone={details.enabled ? 'success' : 'muted'}>{t(details.enabled ? 'inbounds.enabled' : 'inbounds.disabled')}</Badge>
+              {details.testKit && <Badge tone="muted">{t('inbounds.testBadge')}</Badge>}
+            </div>
+            <InboundFacts ib={details} expanded />
+            <div className="mt-5 flex flex-wrap justify-end gap-2">
+              <Button variant="secondary" onClick={() => setViewing(null)}>{t('common.close')}</Button>
+              <Button onClick={() => { setViewing(null); setEditing(details) }}>
+                <Pencil className="h-4 w-4" />
+                {t('common.edit')}
+              </Button>
+            </div>
+          </div>
+        </Dialog>
       )}
 
       {editing && <InboundDialog inbound={editing === 'new' ? null : editing} onClose={() => setEditing(null)} onSaved={invalidate} />}
@@ -307,15 +344,32 @@ function TargetField(props: {
   )
 }
 
-function InboundFacts({ ib }: { ib: Inbound }) {
+function InboundFacts({ ib, expanded = false }: { ib: Inbound; expanded?: boolean }) {
   const { t } = useTranslation()
+  const kindLabel = useKindLabel()
   const nodes = useQuery({ queryKey: ['nodes'], queryFn: api.nodes.list, staleTime: 30_000 })
   const nodeName = (id: number) => nodes.data?.find((n) => n.id === id)?.name ?? '#' + id
   const facts: [string, string][] = []
-  if (realityProtocols.includes(ib.protocol)) facts.push([t('inbounds.target'), ib.serverName])
-  if (ib.protocol === 'hysteria2') facts.push([t('inbounds.masquerade'), ib.masquerade?.replace(/^https:\/\/|\/$/g, '') ?? ''])
+  if (expanded) {
+    facts.push([t('inbounds.protocol'), kindLabel(ib.protocol, ib.transport)])
+    facts.push([t('inbounds.port'), t('inbounds.portLabel', { network: ib.network.toUpperCase(), port: ib.port })])
+    if (ib.core) facts.push([t('inbounds.core'), cores[ib.core]?.title ?? ib.core])
+    if (!ib.nodeId) facts.push([t('inbounds.server'), t('servers.thisServer')])
+    if (ib.xhttpPath) facts.push([t('inbounds.xhttpPath'), ib.xhttpPath])
+    if (ib.xhttpMode) facts.push([t('inbounds.xhttpMode'), ib.xhttpMode])
+    if (ib.grpcServiceName) facts.push([t('inbounds.grpcServiceName'), ib.grpcServiceName])
+    if (ib.wsPath) facts.push([t('inbounds.wsPath'), ib.wsPath])
+    if (ib.hopPorts) facts.push(['Port hopping', ib.hopPorts])
+  }
+  if (realityProtocols.includes(ib.protocol)) {
+    facts.push([t('inbounds.target'), ib.target || '—'])
+    if (ib.serverName && (expanded || ib.serverName !== ib.target?.replace(/:443$/, ''))) {
+      facts.push([t('inbounds.serverName'), ib.serverName])
+    }
+  }
+  if (ib.protocol === 'hysteria2') facts.push([t('inbounds.masquerade'), (expanded ? ib.masquerade : ib.masquerade?.replace(/^https:\/\/|\/$/g, '')) || '—'])
   if (certProtocols.includes(ib.protocol)) facts.push([t('inbounds.hySni'), ib.serverName])
-  if (ib.protocol === 'shadowtls') facts.push([t('inbounds.handshake'), ib.target?.replace(/:443$/, '') ?? ''])
+  if (ib.protocol === 'shadowtls') facts.push([t('inbounds.handshake'), (expanded ? ib.target : ib.target?.replace(/:443$/, '')) || '—'])
   if (ib.address) facts.push([t('inbounds.address'), ib.address])
   if (ib.nodeId) facts.push([t('inbounds.server'), nodeName(ib.nodeId)])
   facts.push([t('inbounds.appsLabel'), ib.apps.map((a) => t(`inbounds.apps.${a}Short`)).join(', ')])
@@ -324,9 +378,9 @@ function InboundFacts({ ib }: { ib: Inbound }) {
     <>
       <dl className="mt-4 space-y-1.5 text-sm">
         {facts.map(([k, v]) => (
-          <div key={k} className="flex min-w-0 justify-between gap-4">
+          <div key={k} className={expanded ? 'grid gap-1 sm:grid-cols-2 sm:gap-4' : 'flex min-w-0 justify-between gap-4'}>
             <dt className="shrink-0 text-muted-foreground">{k}</dt>
-            <dd className="min-w-0 truncate text-right" title={v}>
+            <dd className={expanded ? 'min-w-0 wrap-anywhere sm:text-right' : 'min-w-0 truncate text-right'} title={v}>
               {v}
             </dd>
           </div>
@@ -660,7 +714,7 @@ function InboundDialog({ inbound, onClose, onSaved }: { inbound: Inbound | null;
             )}
 
             {p === 'vmess' && form.transport === 'ws' && (
-              <Field label="WebSocket path" hint={t('inbounds.xhttpPathHint')} error={errors.wsPath}>
+              <Field label={t('inbounds.wsPath')} hint={t('inbounds.xhttpPathHint')} error={errors.wsPath}>
                 {(id) => <Input id={id} value={form.wsPath} onChange={(e) => set('wsPath', e.target.value)} placeholder="/…" />}
               </Field>
             )}

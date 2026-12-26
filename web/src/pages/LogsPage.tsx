@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useQuery } from '@tanstack/react-query'
+import { useInfiniteQuery } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
 import { AlertTriangle, ChevronDown, CircleCheck, Info, Pause, Play, Search, ShieldAlert } from 'lucide-react'
 import { api, logStreamUrl, type AuditRecord, type LogEntry, type LogFilter, type PanelEvent } from '@/lib/api'
 import { cn, formatBytes } from '@/lib/utils'
+import { indexLogHistory } from '@/lib/logRows'
 import { Badge, Button, Card, EmptyState, Input, PageHeader, Select } from '@/components/ui'
 
 type Tab = 'system' | 'events' | 'audit'
@@ -52,6 +54,39 @@ const levelDot: Record<LogEntry['level'], string> = {
 
 const MAX_LIVE = 500
 
+// Fetch one extra row to distinguish a full last page from a page with a successor.
+function useJournal<T extends { id: number }>(
+  key: readonly unknown[],
+  load: (before: number, limit: number) => Promise<T[]>,
+  size = 100,
+) {
+  const { t } = useTranslation()
+  const q = useInfiniteQuery({
+    queryKey: key,
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) => load(pageParam, size + 1),
+    getNextPageParam: (last) => last.length > size ? last[size - 1].id : undefined,
+    refetchInterval: key[0] === 'events' ? 15_000 : false,
+    refetchOnWindowFocus: key[0] !== 'logs',
+  })
+  const rows = useMemo(() => q.data?.pages.flatMap((page) => page.slice(0, size)) ?? [], [q.data, size])
+  const loadMore = () => q.fetchNextPage({ cancelRefetch: false })
+  const status = q.isError ? (
+    <div role="alert" className="flex items-center gap-3 p-3 text-sm text-destructive">
+      {t('common.error')}
+      <Button size="sm" variant="secondary" disabled={q.isFetching} onClick={() => q.isFetchNextPageError ? loadMore() : q.refetch()}>{t('common.retry')}</Button>
+    </div>
+  ) : q.isPending ? <p role="status" className="p-3 text-sm">{t('common.loading')}</p> : null
+  const more = q.hasNextPage && !q.isFetchNextPageError && (
+    <div className="p-3 text-center">
+      <Button variant="ghost" size="sm" disabled={q.isFetching} onClick={loadMore}>
+        {t(q.isFetchingNextPage ? 'common.loading' : 'logs.older')}
+      </Button>
+    </div>
+  )
+  return { rows, status, more, refetch: q.refetch, fetching: q.isFetching, hasOlder: q.hasNextPage }
+}
+
 function SystemLogs() {
   const { t, i18n } = useTranslation()
   const [source, setSource] = useState('')
@@ -60,7 +95,8 @@ function SystemLogs() {
   const [q, setQ] = useState('')
   const [paused, setPaused] = useState(false)
   const [live, setLive] = useState<LogEntry[]>([])
-  const [older, setOlder] = useState<LogEntry[]>([])
+  const [stream, setStream] = useState<'waiting' | 'live' | 'disconnected'>('waiting')
+  const [attempt, setAttempt] = useState(0)
   const pausedRef = useRef(paused)
   pausedRef.current = paused
 
@@ -71,29 +107,45 @@ function SystemLogs() {
   }, [search])
 
   const filter: LogFilter = useMemo(() => ({ source, level, q }), [source, level, q])
-  const history = useQuery({ queryKey: ['logs', filter], queryFn: () => api.logs(filter) })
+  const history = useJournal(['logs', filter], (before, limit) => api.logs({ ...filter, before }, limit), 300)
 
-  // Live tail: reset when the filter changes, then append from the stream.
+  useEffect(() => setLive([]), [filter])
   useEffect(() => {
-    setLive([])
-    setOlder([])
+    setStream('waiting')
     const es = new EventSource(logStreamUrl(filter))
+    es.onopen = () => setStream('live')
+    es.onerror = () => setStream('disconnected')
     es.onmessage = (m) => {
       if (pausedRef.current) return
       const e = JSON.parse(m.data) as LogEntry
       setLive((cur) => [e, ...cur].slice(0, MAX_LIVE))
     }
-    return () => es.close()
-  }, [filter])
+    return () => {
+      es.onmessage = es.onopen = es.onerror = null
+      es.close()
+    }
+  }, [filter, attempt])
 
-  const rows = [...live, ...(history.data ?? []), ...older]
-  const oldestID = (older.length ? older : (history.data ?? [])).at(-1)?.id
-
-  async function loadOlder() {
-    if (!oldestID) return
-    const more = await api.logs({ ...filter, before: oldestID })
-    setOlder((cur) => [...cur, ...more])
-  }
+  // Reconcile on every successful open (including automatic SSE reconnects),
+  // and after resuming. The journal writer commits its batch once a second.
+  const { refetch, fetching } = history
+  const active = !paused && stream === 'live'
+  const needsRefresh = useRef(false)
+  useEffect(() => {
+    needsRefresh.current = active
+  }, [active, filter, attempt])
+  useEffect(() => {
+    // A refetch during fetchNextPage would just reuse the older-page request.
+    // Consume this reconnect once, after any in-flight page finishes.
+    if (!active || fetching || !needsRefresh.current) return
+    const timer = setTimeout(() => {
+      needsRefresh.current = false
+      void refetch({ cancelRefetch: false })
+    }, 1200)
+    return () => clearTimeout(timer)
+  }, [active, filter, attempt, fetching, refetch])
+  const merge = useMemo(() => indexLogHistory(history.rows, history.hasOlder), [history.rows, history.hasOlder])
+  const rows = useMemo(() => merge(live), [live, merge])
 
   return (
     <Card className="p-0">
@@ -119,13 +171,15 @@ function SystemLogs() {
           {paused ? <Play className="h-4 w-4" /> : <Pause className="h-4 w-4" />}
           {paused ? t('logs.resume') : t('logs.pause')}
         </Button>
-        <span className={cn('flex items-center gap-1.5 text-xs', paused ? 'text-muted-foreground' : 'text-success')}>
-          <span className={cn('h-2 w-2 rounded-full', paused ? 'bg-muted-foreground' : 'animate-pulse bg-success')} />
-          {paused ? t('logs.paused') : t('logs.live')}
+        <span role="status" className={cn('flex items-center gap-1.5 text-xs', active ? 'text-success' : 'text-muted-foreground')}>
+          <span className={cn('h-2 w-2 rounded-full', active ? 'animate-pulse bg-success' : 'bg-muted-foreground')} />
+          {stream !== 'live' ? t(`auditFix.${stream}`) : paused ? t('logs.paused') : t('logs.live')}
         </span>
+        {stream === 'disconnected' && <Button variant="secondary" size="sm" onClick={() => setAttempt((n) => n + 1)}>{t('common.retry')}</Button>}
       </div>
 
-      {rows.length === 0 && !history.isPending ? (
+      {history.status}
+      {rows.length === 0 && !history.status ? (
         <EmptyState icon={<Info className="h-6 w-6" />} title={t('logs.empty')} text={t('logs.emptyText')} />
       ) : (
         <div className="max-h-[65vh] overflow-y-auto font-mono text-xs">
@@ -145,13 +199,7 @@ function SystemLogs() {
               </span>
             </div>
           ))}
-          {oldestID && (
-            <div className="p-3 text-center">
-              <Button variant="ghost" size="sm" onClick={loadOlder}>
-                {t('logs.older')}
-              </Button>
-            </div>
-          )}
+          {history.more}
         </div>
       )}
     </Card>
@@ -174,14 +222,12 @@ function eventText(t: (k: string, o?: Record<string, unknown>) => string, e: Pan
 
 function EventsList() {
   const { t, i18n } = useTranslation()
-  const [more, setMore] = useState<PanelEvent[]>([])
-  const events = useQuery({ queryKey: ['events'], queryFn: () => api.events(), refetchInterval: 15_000 })
-  const rows = [...(events.data ?? []), ...more]
-  const oldest = rows.at(-1)?.id
+  const { rows, status, more } = useJournal(['events'], api.events)
 
   return (
     <Card className="p-0">
-      {rows.length === 0 && !events.isPending ? (
+      {status}
+      {rows.length === 0 && !status ? (
         <EmptyState icon={<Info className="h-6 w-6" />} title={t('logs.empty')} text={t('logs.emptyText')} />
       ) : (
         <ul>
@@ -190,30 +236,25 @@ function EventsList() {
               <span className="mt-0.5">{severityIcon[e.severity]}</span>
               <div className="min-w-0 flex-1">
                 <div className="text-sm">{eventText(t, e, i18n.language)}</div>
+                {!!e.userId && !!e.userName && <Link to="/users" search={{ user: e.userId }} className="text-xs underline">{t('auditFix.openUser')}</Link>}
                 {e.message && <div className="mt-0.5 break-words font-mono text-xs text-muted-foreground">{e.message}</div>}
               </div>
               <span className="shrink-0 text-xs text-muted-foreground">{when(e.ts, i18n.language)}</span>
             </li>
           ))}
-          {oldest && events.data && events.data.length >= 100 && (
-            <li className="p-3 text-center">
-              <Button variant="ghost" size="sm" onClick={async () => setMore([...more, ...(await api.events(oldest))])}>
-                {t('logs.older')}
-              </Button>
-            </li>
-          )}
         </ul>
       )}
+      {more}
     </Card>
   )
 }
 
 function AuditList() {
   const { t, i18n } = useTranslation()
-  const audit = useQuery({ queryKey: ['audit'], queryFn: () => api.audit() })
+  const { rows, status, more } = useJournal(['audit'], api.audit)
   const [open, setOpen] = useState<number | null>(null)
 
-  if (audit.data?.length === 0) {
+  if (!rows.length && !status) {
     return (
       <Card>
         <EmptyState icon={<Info className="h-6 w-6" />} title={t('logs.empty')} text={t('logs.emptyText')} />
@@ -222,12 +263,15 @@ function AuditList() {
   }
   return (
     <Card className="p-0">
+      {status}
       <ul>
-        {(audit.data ?? []).map((r: AuditRecord) => (
+        {rows.map((r: AuditRecord) => (
           <li key={r.id} className="border-b px-5 py-3 last:border-0">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
               <span className="font-medium">{t(`logs.actions.${r.action.replace('.', '_')}`, { defaultValue: r.action })}</span>
-              {r.targetId !== '0' && <Badge tone="muted">#{r.targetId}</Badge>}
+              {r.targetType === 'user' && Number(r.targetId) > 0 && r.action !== 'user.delete'
+                ? <Link to="/users" search={{ user: Number(r.targetId) }} className="underline">#{r.targetId}</Link>
+                : r.targetId && r.targetId !== '0' && <Badge tone="muted">#{r.targetId}</Badge>}
               <span className="text-muted-foreground">{r.admin || t('logs.system')}</span>
               <span className="ml-auto text-xs text-muted-foreground">{when(r.ts, i18n.language)}</span>
               {r.diff !== null && JSON.stringify(r.diff) !== '{}' && (
@@ -246,6 +290,7 @@ function AuditList() {
           </li>
         ))}
       </ul>
+      {more}
     </Card>
   )
 }

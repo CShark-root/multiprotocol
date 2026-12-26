@@ -1,5 +1,8 @@
 package agent
 
+// SystemSnapshot reads only OS counters, without probing or starting cores.
+func SystemSnapshot() SystemInfo { return readSystemInfo() }
+
 type SystemInfo struct {
 	CPUs          int     `json:"cpus"`
 	UptimeSeconds int64   `json:"uptimeSeconds"`

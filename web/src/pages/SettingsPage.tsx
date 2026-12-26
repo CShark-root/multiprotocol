@@ -1,11 +1,13 @@
 import { useEffect, useState, type FormEvent } from 'react'
+import { useLocation, useNavigate } from '@tanstack/react-router'
 import { useTranslation } from 'react-i18next'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Archive, Activity, Cpu, Check, Download, Globe, KeyRound, Monitor, RefreshCw, Send, ShieldCheck, ShieldOff } from 'lucide-react'
 import { ApiError, api, basePath, coreVersions, extras, type PanelSettings, type SubSettings } from '@/lib/api'
-import { Badge, Button, Card, Dialog, Field, Input, PageHeader, Select, Switch, Tabs, useSavedTab, Section } from '@/components/ui'
+import { Badge, Button, Dialog, Field, Input, PageHeader, Select, Switch, Tabs, useSavedTab, Section } from '@/components/ui'
 import { RestoreBackup } from '@/components/RestoreBackup'
 import { CopyButton, QrImage } from '@/components/share'
+import { isNewer } from '@/lib/versions'
 
 const tabs = ['access', 'security', 'maintenance'] as const
 type Tab = (typeof tabs)[number]
@@ -13,11 +15,25 @@ type Tab = (typeof tabs)[number]
 export function SettingsPage() {
   const { t } = useTranslation()
   const [tab, choose] = useSavedTab<Tab>('settings.tab', tabs)
+  const hash = useLocation({ select: location => location.hash })
+  const navigate = useNavigate()
+  function chooseTab(next: Tab) {
+    choose(next)
+    if (hash === 'panel-update' || hash === 'core-update') {
+      void navigate({ to: '/settings', hash: '', replace: true, resetScroll: false })
+    }
+  }
+  useEffect(() => {
+    if (hash !== 'panel-update' && hash !== 'core-update') return
+    choose('maintenance')
+    const frame = requestAnimationFrame(() => document.getElementById(hash)?.scrollIntoView())
+    return () => cancelAnimationFrame(frame)
+  }, [hash])
   return (
     <>
       <PageHeader title={t('settings.title')} subtitle={t('settings.subtitle')} />
       <div className="mx-auto max-w-3xl">
-        <Tabs tabs={tabs} value={tab} onChange={choose} label={(v) => t(`settings.tab_${v}`)} />
+        <Tabs tabs={tabs} value={tab} onChange={chooseTab} label={(v) => t(`settings.tab_${v}`)} />
         <div className="space-y-4">
           {tab === 'access' && (
             <>
@@ -36,9 +52,9 @@ export function SettingsPage() {
           {tab === 'maintenance' && (
             <>
               <TrafficHistoryCard />
-              <UpdateCard />
+              <div id="panel-update" className="scroll-mt-20"><UpdateCard /></div>
               <CoresAutoCard />
-              <CoreVersionsCard />
+              <div id="core-update" className="scroll-mt-20"><CoreVersionsCard /></div>
               <BackupCard />
               <TelegramCard />
             </>
@@ -112,6 +128,17 @@ function fieldError(err: unknown, field: string) {
   return err instanceof ApiError && err.field === field ? err.message : undefined
 }
 
+function LoadState({ query }: { query: { isError: boolean; isFetching: boolean; refetch: () => Promise<unknown> } }) {
+  const { t } = useTranslation()
+  if (!query.isError) return <p role="status" className="text-sm text-muted-foreground">{t('common.loading')}</p>
+  return (
+    <div role="alert" className="flex items-center gap-3 text-sm text-destructive">
+      {t('common.error')}
+      <Button variant="secondary" size="sm" disabled={query.isFetching} onClick={() => query.refetch()}>{t('common.retry')}</Button>
+    </div>
+  )
+}
+
 function AddressCard() {
   const { t } = useTranslation()
   const q = useQuery({ queryKey: ['settings', 'panel'], queryFn: api.settings.panel })
@@ -135,7 +162,7 @@ function AddressCard() {
   })
   const restart = useMutation({ mutationFn: api.settings.restart, onSuccess: () => setRestarting(true) })
 
-  if (!form || !q.data) return <Card>{t('common.loading')}</Card>
+  if (!form || !q.data) return <Section icon={<Monitor className="h-4 w-4" />} title={t('settings.address')}><LoadState query={q} /></Section>
   const set = <K extends keyof PanelSettings>(k: K, v: PanelSettings[K]) => setForm({ ...form, [k]: v })
   const err = (f: string) => fieldError(save.error, f)
   const generalError = save.error instanceof ApiError && !['port', 'password', 'publicHost'].includes(save.error.field ?? '') ? save.error.message : ''
@@ -247,11 +274,12 @@ function TrafficHistoryCard() {
         </div>
         <Switch
           checked={q.data?.detailed ?? false}
-          disabled={q.isPending || save.isPending}
+          disabled={!q.data || q.isError || save.isPending}
           onChange={(detailed) => save.mutate({ detailed })}
           label={t('settings.trafficHistoryToggle')}
         />
       </div>
+      {q.isError && <LoadState query={q} />}
       {save.isError && <p className="mt-3 text-sm text-destructive">{t('common.error')}</p>}
     </Section>
   )
@@ -743,7 +771,7 @@ function UpdateCard() {
     queryFn: () => api.update.status(false),
     // The panel restarts during an update: keep asking until it answers.
     refetchInterval: started !== null ? 3000 : false,
-    retry: started !== null ? true : 1,
+    retry: 1,
   })
   const system = useQuery({ queryKey: ['system'], queryFn: api.system })
   const qc = useQueryClient()
@@ -752,6 +780,7 @@ function UpdateCard() {
     onSuccess: (d) => qc.setQueryData(['update'], d),
   })
   const [startedAt, setStartedAt] = useState(0)
+  const [unconfirmed, setUnconfirmed] = useState(false)
   const [withCores, setWithCores] = useState(false)
   const [doneTo, setDoneTo] = useState<string | null>(null)
   const [result, setResult] = useState<'ok' | 'failed' | null>(null)
@@ -769,6 +798,7 @@ function UpdateCard() {
   const start = useMutation({
     mutationFn: (cores: boolean) => api.update.start(cores),
     onMutate: (cores) => {
+      setUnconfirmed(false)
       setStartedAt(Date.now())
       setWithCores(cores)
     },
@@ -812,11 +842,11 @@ function UpdateCard() {
   if (!d)
     return (
       <Section icon={<Download className="h-4 w-4" />} title={t('update.title')}>
-        <p className="text-sm text-muted-foreground">{t('update.checking')}</p>
+        <LoadState query={q} />
       </Section>
     )
   const latest = d.latest?.tag
-  const newer = Boolean(latest && latest !== d.current)
+  const newer = latest && !d.error ? isNewer(latest, d.current) : undefined
   // Stages from the "==> step" lines of this run's log.
   // Until the updater picks the request up, the log is the previous run's.
   const runLog = busy && (start.isPending || d.pending) ? [] : log
@@ -854,9 +884,9 @@ function UpdateCard() {
               <span className="font-mono text-base font-semibold">{d.current}</span>
               {newer ? (
                 <Badge tone="accent">{t('update.available', { version: latest })}</Badge>
-              ) : latest ? (
+              ) : newer === false ? (
                 <Badge tone="success">{t('update.upToDate')}</Badge>
-              ) : null}
+              ) : !d.error ? <Badge tone="muted">{t('dashboard.versionUnknown')}</Badge> : null}
             </div>
             <div className="mt-0.5 text-xs text-muted-foreground">
               {d.error ? t('update.checkFailed', { error: d.error }) : t('update.source', { repo: d.repo })}
@@ -864,6 +894,8 @@ function UpdateCard() {
           </div>
         </div>
 
+        {unconfirmed && <p role="alert" className="text-sm text-warning">{t('auditFix.unconfirmed')}</p>}
+        {check.isError && <p role="alert" className="text-sm text-destructive">{t('common.error')}</p>}
         {result && !busy && (
           <p className={'rounded-xl px-3.5 py-2.5 text-sm ' + (result === 'ok' ? 'bg-success-soft text-success' : 'bg-destructive/10 text-destructive')}>
             {result === 'ok' ? t('update.resultOk') : t('update.failedRun')}
@@ -900,6 +932,9 @@ function UpdateCard() {
               })}
             </ol>
             {panelDown && !doneTo && <p className="text-xs text-muted-foreground">{t('update.restarting')}</p>}
+            {started !== null && !doneTo && elapsed >= 60 && (
+              <Button variant="secondary" size="sm" onClick={() => { setStarted(null); setUnconfirmed(true) }}>{t('auditFix.stopWaiting')}</Button>
+            )}
             {runLog.length > 0 && (
               <pre className="max-h-40 overflow-auto rounded-lg bg-muted p-2.5 text-[11px] text-foreground">{runLog.filter((l) => !l.startsWith('==> ')).slice(-12).join('\n')}</pre>
             )}
@@ -1106,7 +1141,7 @@ function CoresAutoCard() {
   return (
     <Section icon={<RefreshCw className="h-4 w-4" />} title={t('update.autoTitle')} hint={t('update.autoHint')}>
       {!q.data ? (
-        <p className="text-sm text-muted-foreground">{t('common.loading')}</p>
+        <LoadState query={q} />
       ) : !q.data.supported || !s ? (
         <p className="text-sm text-muted-foreground">{t('update.autoUnsupported')}</p>
       ) : (
@@ -1129,6 +1164,7 @@ function CoresAutoCard() {
               )}
             </Field>
           )}
+          {save.isError && <p role="alert" className="text-sm text-destructive">{t('common.error')}</p>}
           {clock && (
             <p className="text-sm">
               {t('update.autoClock', { time: clock.time, zone: utc(clock.offset) })}
@@ -1165,7 +1201,7 @@ function SubscriptionCard() {
   return (
     <Section icon={<Send className="h-4 w-4" />} title={t('subSettings.title')} hint={t('subSettings.hint')}>
       {!s ? (
-        <p className="text-sm text-muted-foreground">{t('common.loading')}</p>
+        <LoadState query={q} />
       ) : (
         <form
           className="space-y-4"
@@ -1219,28 +1255,45 @@ const coreTitles: Record<string, string> = { xray: 'Xray', hysteria: 'Hysteria2'
 // версия закрепляется: ночное автообновление её не трогает.
 function CoreVersionsCard() {
   const { t, i18n } = useTranslation()
-  const [waiting, setWaiting] = useState<{ core: string; version: string } | null>(null)
-  const q = useQuery({ queryKey: ['core-versions'], queryFn: coreVersions.list, refetchInterval: waiting ? 5_000 : false, retry: true })
+  type Target = { core: string; version: string }
+  const [waiting, setWaiting] = useState<Target | null>(null)
+  const [unconfirmed, setUnconfirmed] = useState<Target | null>(null)
+  const q = useQuery({ queryKey: ['core-versions'], queryFn: coreVersions.list, refetchInterval: waiting ? 5_000 : false, retry: 1 })
   const [picked, setPicked] = useState<Record<string, string>>({})
   const install = useMutation({
-    mutationFn: (v: { core: string; version: string }) => coreVersions.install(v.core, v.version),
-    onSuccess: (_, v) => setWaiting(v),
+    mutationFn: (v: Target) => coreVersions.install(v.core, v.version),
+    onSuccess: (_, v) => { setUnconfirmed(null); setWaiting(v) },
   })
   const cores = q.data?.cores ?? []
   // Ждём, пока ядро станет нужной версии (панель за это время перезапустится).
-  const done = waiting && cores.some((c) => c.core === waiting.core && (waiting.version === 'latest' ? c.current === c.latest : c.current === waiting.version))
+  const target = waiting ?? unconfirmed
+  const done = target && q.isSuccess && cores.some((c) =>
+    c.core === target.core && (target.version === 'latest'
+      ? !!c.latest && !c.pinned && c.current === c.latest
+      : c.current === target.version))
   useEffect(() => {
-    if (!done) return
-    const id = setTimeout(() => setWaiting(null), 4000)
+    if (!waiting && !done) return
+    const id = setTimeout(() => {
+      setWaiting(null)
+      setUnconfirmed(done ? null : waiting)
+    }, done ? 4000 : 5 * 60_000)
     return () => clearTimeout(id)
-  }, [done])
+  }, [done, waiting])
   const err = install.error instanceof ApiError ? install.error.message : install.error ? t('common.error') : ''
   const date = (s: string) => new Date(s).toLocaleDateString(i18n.language, { day: 'numeric', month: 'short', year: 'numeric' })
 
   return (
     <Section icon={<Cpu className="h-4 w-4" />} title={t('coreVersions.title')} hint={t('coreVersions.hint')}>
+      {waiting && !done && (
+        <Button size="sm" variant="secondary" onClick={() => { setWaiting(null); setUnconfirmed(waiting) }}>{t('auditFix.stopWaiting')}</Button>
+      )}
+      {unconfirmed && !done && (
+        <div role="alert" className="mb-3 text-sm text-warning">
+          {t('auditFix.unconfirmed')} <Button size="sm" variant="secondary" disabled={q.isFetching} onClick={() => q.refetch()}>{t('common.retry')}</Button>
+        </div>
+      )}
       {!q.data ? (
-        <p className="text-sm text-muted-foreground">{t('common.loading')}</p>
+        <LoadState query={q} />
       ) : !q.data.supported ? (
         <p className="text-sm text-muted-foreground">{t('update.autoUnsupported')}</p>
       ) : (
@@ -1254,7 +1307,8 @@ function CoreVersionsCard() {
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-medium">{coreTitles[c.core] ?? c.core}</span>
                   <span className="font-mono text-sm">{c.current}</span>
-                  {c.current === c.latest && <Badge tone="success">{t('coreVersions.latest')}</Badge>}
+                  {!c.error && isNewer(c.latest, c.current) === false && <Badge tone="success">{t('coreVersions.latest')}</Badge>}
+                  {!c.error && isNewer(c.latest, c.current) === undefined && <Badge tone="muted">{t('dashboard.versionUnknown')}</Badge>}
                   {c.pinned && <Badge tone="warning">{t('coreVersions.pinned')}</Badge>}
                 </div>
                 {c.error && <p className="mt-1 text-xs text-destructive">{c.error}</p>}
@@ -1273,13 +1327,13 @@ function CoreVersionsCard() {
                     <Button
                       size="sm"
                       variant="secondary"
-                      disabled={busy || install.isPending || value === c.current}
+                      disabled={!!waiting || install.isPending || value === c.current}
                       onClick={() => install.mutate({ core: c.core, version: value })}
                     >
                       {busy ? t('coreVersions.installing') : t('coreVersions.install')}
                     </Button>
                     {c.pinned && (
-                      <Button size="sm" variant="ghost" disabled={busy || install.isPending} onClick={() => install.mutate({ core: c.core, version: 'latest' })}>
+                      <Button size="sm" variant="ghost" disabled={!!waiting || install.isPending} onClick={() => install.mutate({ core: c.core, version: 'latest' })}>
                         {t('coreVersions.toLatest')}
                       </Button>
                     )}
@@ -1287,7 +1341,7 @@ function CoreVersionsCard() {
                 )}
                 {choice?.note && <p className="mt-2 text-xs text-muted-foreground">{t(`coreVersions.${choice.note}`)}</p>}
                 {busy && <p className="mt-2 text-xs text-muted-foreground">{t('coreVersions.wait')}</p>}
-                {done && waiting?.core === c.core && <p className="mt-2 text-xs text-success">{t('coreVersions.done', { version: c.current })}</p>}
+                {done && target?.core === c.core && <p className="mt-2 text-xs text-success">{t('coreVersions.done', { version: c.current })}</p>}
               </div>
             )
           })}

@@ -9,7 +9,9 @@ import { useNavigate, useSearch } from '@tanstack/react-router'
 import { ShareRow, WireGuardRow } from '@/components/share'
 import { TrafficChart } from '@/components/TrafficChart'
 import { MinuteTrafficChart } from '@/components/MinuteTrafficChart'
+import { canSelect, minuteRefresh } from '@/lib/minuteChart'
 import { useKindLabel } from './InboundsPage'
+import type { SubscriptionPreviewRow } from '@/lib/api'
 
 const statusTone: Record<UserStatus, 'success' | 'muted' | 'warning' | 'danger'> = {
   active: 'success',
@@ -26,10 +28,14 @@ export function UsersPage() {
   const qc = useQueryClient()
   const users = useQuery({ queryKey: ['users'], queryFn: api.users.list })
   const online = useQuery({ queryKey: ['online'], queryFn: api.online, refetchInterval: 5_000 })
-  const onlineBy = useMemo(() => new Map((online.data ?? []).map((o) => [o.userId, o])), [online.data])
+  const onlineBy = useMemo(() => new Map((online.isError ? [] : online.data?.entries ?? []).map((o) => [o.userId, o])), [online.data, online.isError])
+  const unknownOnline = !online.isSuccess || online.data.partial
   const [query, setQuery] = useState('')
   const [requestedPage, setPage] = useState(0)
-  const search = useSearch({ strict: false }) as { user?: number }
+  const search = useSearch({ strict: false }) as { user?: number; status?: string }
+  const status = search.status === 'online' || (search.status && Object.hasOwn(statusTone, search.status))
+    ? search.status as 'online' | UserStatus
+    : undefined
   const navigate = useNavigate()
   const [editing, setEditing] = useState<User | 'new' | null>(null)
   const [deleting, setDeleting] = useState<User | null>(null)
@@ -50,9 +56,11 @@ export function UsersPage() {
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
-    const list = users.data ?? []
-    return q ? list.filter((u) => u.name.toLowerCase().includes(q) || u.note.toLowerCase().includes(q)) : list
-  }, [users.data, query])
+    return (users.data ?? []).filter((u) => {
+      if (status === 'online' ? !onlineBy.has(u.id) : status && u.status !== status) return false
+      return !q || u.name.toLowerCase().includes(q) || u.note.toLowerCase().includes(q)
+    })
+  }, [users.data, query, status, onlineBy])
 
   const pageSize = 20
   const pages = Math.max(1, Math.ceil(filtered.length / pageSize))
@@ -60,7 +68,9 @@ export function UsersPage() {
   const shown = filtered.slice(page * pageSize, (page + 1) * pageSize)
   // Быстрый поиск открывает карточку пользователя через ?user=ID.
   const details = search.user ? users.data?.find((u) => u.id === search.user) : undefined
-  const closeDetails = () => navigate({ to: '/users', search: {}, replace: true })
+  const openDetails = (user: number) => navigate({ to: '/users', search: { user, status }, replace: true, resetScroll: false })
+  const closeDetails = () => navigate({ to: '/users', search: { status }, replace: true, resetScroll: false })
+  const waitingForOnline = status === 'online' && (online.isPending || online.isError)
 
   const lng = i18n.language
   const addButton = (
@@ -74,6 +84,24 @@ export function UsersPage() {
     <>
       <PageHeader title={t('users.title')} subtitle={t('users.subtitle')} actions={users.data?.length ? addButton : undefined} />
 
+      {search.user && users.isSuccess && !users.isFetching && !details && (
+        <div role="status" className="mb-3 flex flex-wrap items-center gap-2 text-sm">
+          {t('auditFix.userMissing', { id: search.user })}
+          <Button size="sm" variant="secondary" onClick={closeDetails}>{t('common.close')}</Button>
+        </div>
+      )}
+
+      {status && (
+        <div className="mb-3 flex flex-wrap items-center gap-2 text-sm">
+          <span>{t('users.colStatus')} · {status === 'online' ? t('dashboard.online') : t(`users.status.${status}`)}</span>
+          <Button size="sm" variant="secondary" onClick={() => {
+            setPage(0)
+            navigate({ to: '/users', search: {}, replace: true })
+          }}>{t('users.clearStatus')}</Button>
+        </div>
+      )}
+      {(online.data?.partial || (online.isError && status !== 'online')) &&
+        <p role="status" className="mb-3 text-sm text-muted-foreground">{t('dashboard.partialOnline')}</p>}
       {toggle.isError && <p role="alert" className="text-sm text-destructive">{t('common.error')}</p>}
       <Card className="p-0">
         {users.isPending ? (
@@ -94,10 +122,12 @@ export function UsersPage() {
                 <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
                 <Input value={query} onChange={(e) => (setQuery(e.target.value), setPage(0))} placeholder={t('users.search')} className="pl-9" />
               </div>
-              <span className="text-xs text-muted-foreground">{t('users.count', { count: filtered.length })}</span>
+              {!waitingForOnline && !(status === 'online' && unknownOnline) && <span className="text-xs text-muted-foreground">{t('users.count', { count: filtered.length })}</span>}
             </div>
-            {filtered.length === 0 ? (
-              <p className="p-6 text-sm text-muted-foreground">{t('users.nothingFound')}</p>
+            {waitingForOnline ? (
+              <div className="p-6"><QueryNotice query={online} /></div>
+            ) : filtered.length === 0 ? (
+              <p className="p-6 text-sm text-muted-foreground">{t(status === 'online' && unknownOnline ? 'dashboard.onlineUnknown' : 'users.nothingFound')}</p>
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-sm">
@@ -115,10 +145,20 @@ export function UsersPage() {
                     {shown.map((u) => {
                       const left = u.expireAt ? (new Date(u.expireAt).getTime() - Date.now()) / 86_400_000 : null
                       return (
-                        <tr key={u.id} className="border-t transition hover:bg-muted/50">
+                        <tr
+                          key={u.id}
+                          className="cursor-pointer border-t transition hover:bg-muted/50 focus-within:bg-muted/50"
+                          onClick={(event) => {
+                            const target = event.target
+                            // RowMenu renders in a portal. Its events also bubble through this row.
+                            if (!(target instanceof Element) || !event.currentTarget.contains(target)) return
+                            if (target.closest('button, a, [data-actions]') || window.getSelection()?.toString()) return
+                            openDetails(u.id)
+                          }}
+                        >
                           <td className="px-5 py-3">
-                            <button type="button" className="flex items-center gap-2 text-left font-medium underline-offset-4 hover:underline" onClick={() => navigate({ to: '/users', search: { user: u.id }, replace: true })}>
-                              <OnlineDot entry={onlineBy.get(u.id)} />
+                            <button type="button" className="flex items-center gap-2 text-left font-medium underline-offset-4 hover:underline" aria-haspopup="dialog" onClick={() => openDetails(u.id)}>
+                              <OnlineDot entry={onlineBy.get(u.id)} unknown={unknownOnline} />
                               {u.name}
                             </button>
                             {u.note && <div className="pl-4 text-xs text-muted-foreground">{u.note}</div>}
@@ -151,7 +191,7 @@ export function UsersPage() {
                           <td className={cn('px-5 py-3 whitespace-nowrap', left === null ? 'text-muted-foreground' : left < 0 ? 'text-destructive' : left <= 3 ? 'text-warning' : 'text-muted-foreground')}>
                             {u.expireAt ? formatDate(u.expireAt, lng) : t('common.never')}
                           </td>
-                          <td className="px-5 py-3">
+                          <td data-actions className="cursor-auto px-5 py-3">
                             <div className="flex items-center justify-end gap-1">
                               <Button variant="ghost" size="icon" aria-label={t('users.connect')} title={t('users.connect')} onClick={() => setConnecting(u)}>
                                 <QrCode className="h-4 w-4" />
@@ -205,6 +245,7 @@ export function UsersPage() {
           key={details.id}
           user={details}
           online={onlineBy.get(details.id)}
+          unknownOnline={unknownOnline}
           onClose={closeDetails}
           onEdit={() => {
             setEditing(details)
@@ -234,10 +275,56 @@ export function UsersPage() {
   )
 }
 
+type PreviewFormat = 'links' | 'singbox' | 'mihomo'
+
+function exclusion(row: SubscriptionPreviewRow, format: PreviewFormat) {
+  if (row.reason) return row.reason
+  if (row.transport === 'xhttp') return 'xhttp'
+  if (format === 'singbox' && ['tuic', 'anytls', 'hysteria2'].includes(row.protocol)) return 'cert'
+  return 'unsupported'
+}
+
+function SubscriptionPreview({ rows }: { rows: SubscriptionPreviewRow[] }) {
+  const { t } = useTranslation()
+  const kindLabel = useKindLabel()
+  const [format, setFormat] = useState<PreviewFormat>('links')
+  const count = rows.filter(row => row[format]).length
+  return (
+    <details className="rounded-xl border p-3">
+      <summary className="cursor-pointer text-sm font-medium">{t('connect.preview')}</summary>
+      <Select className="mt-3" aria-label={t('connect.previewFormat')} value={format}
+        onChange={event => setFormat(event.target.value as PreviewFormat)}>
+        <option value="links">{t('connect.listFormat')}</option>
+        <option value="singbox">sing-box · JSON</option>
+        <option value="mihomo">Mihomo · Clash</option>
+      </Select>
+      <p className="mt-3 text-xs text-muted-foreground" role="status">
+        {count ? t('connect.included', { count, total: rows.length }) : t('connect.emptyFormat')}
+      </p>
+      <ul className="mt-2 max-h-60 divide-y overflow-auto">
+        {rows.map(row => (
+          <li key={row.inboundId} className="flex items-start gap-2 py-2 text-sm">
+            {row[format] ? <CircleCheck className="mt-0.5 h-4 w-4 shrink-0 text-success" aria-hidden /> :
+              <Ban className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />}
+            <div className="min-w-0 wrap-anywhere">
+              <div>{row.remark || '#' + row.inboundId}</div>
+              <div className="text-xs text-muted-foreground">
+                {kindLabel(row.protocol, row.transport)}
+                {!row[format] && ' · ' + t(`connect.excluded.${exclusion(row, format)}`)}
+              </div>
+            </div>
+          </li>
+        ))}
+      </ul>
+    </details>
+  )
+}
+
 function ConnectDialog({ user, onClose }: { user: User; onClose: () => void }) {
   const { t } = useTranslation()
   const kindLabel = useKindLabel()
   const links = useQuery({ queryKey: ['users', user.id, 'links'], queryFn: () => api.users.links(user.id) })
+  const status = links.data?.status ?? user.status
   return (
     <Dialog open onClose={onClose} title={t('connect.title', { name: user.name })}>
       {links.isPending ? (
@@ -249,19 +336,23 @@ function ConnectDialog({ user, onClose }: { user: User; onClose: () => void }) {
         </div>
       ) : (
         <div className="max-h-[70vh] space-y-4 overflow-y-auto pr-1">
-          {user.status !== 'active' && user.status !== 'throttled' && (
+          {status !== 'active' && status !== 'throttled' && (
             <p className="rounded-xl bg-warning-soft px-3.5 py-2.5 text-sm text-warning">{t('connect.disabledUser')}</p>
           )}
+          {links.data.preview && links.data.preview.length > 0 && <SubscriptionPreview rows={links.data.preview} />}
           {links.data.links.map((l) => l.wireguard && (
             <WireGuardRow key={l.inboundId} name={l.remark} id={l.inboundId} profile={l.wireguard} />
           ))}
           {links.data.links.some((l) => l.protocol !== 'wireguard') && (() => {
             // Which methods each subscription carries, named the way the admin named them.
-            const names = (family: 'xray' | 'singbox' | 'mihomo') =>
-              links.data.links
+            const names = (family: 'xray' | 'singbox' | 'mihomo') => {
+              const format = family === 'xray' ? 'links' : family
+              if (links.data.preview) return links.data.preview.filter(row => row[format]).map(row => row.remark).join(', ') || '—'
+              return links.data.links
                 .filter((l) => l.inSub && l.apps.includes(family) && (family !== 'xray' || l.url))
                 .map((l) => l.remark)
                 .join(', ') || '—'
+            }
             return (
               <div className="space-y-2">
                 <div className="text-sm font-medium">{t('connect.subscriptions')}</div>
@@ -500,20 +591,31 @@ function UserDialog({ user, onClose, onSaved }: { user: User | null; onClose: ()
   )
 }
 
-function OnlineDot({ entry }: { entry?: OnlineEntry }) {
+function OnlineDot({ entry, unknown }: { entry?: OnlineEntry; unknown: boolean }) {
   const { t } = useTranslation()
-  const label = entry ? t('users.onlineNow', { ips: entry.ips.join(', ') || '—' }) : t('users.offline')
+  const label = entry ? t('users.onlineNow', { ips: entry.ips.join(', ') || '—' }) : t(unknown ? 'dashboard.onlineUnknown' : 'users.offline')
   return (
     <span
       role="img"
       aria-label={label}
       title={label}
-      className={entry ? 'h-2 w-2 shrink-0 rounded-full bg-success' : 'h-2 w-2 shrink-0 rounded-full border border-muted-foreground/50'}
+      className={cn('h-2 w-2 shrink-0 rounded-full', entry ? 'bg-success' : unknown ? 'bg-warning' : 'border border-muted-foreground/50')}
     />
   )
 }
 
-function UserDetails({ user, online, onClose, onEdit }: { user: User; online?: OnlineEntry; onClose: () => void; onEdit: () => void }) {
+function QueryNotice({ query }: { query: { isError: boolean; isFetching: boolean; refetch: () => unknown } }) {
+  const { t } = useTranslation()
+  if (!query.isError) return <p role="status" className="text-sm text-muted-foreground">{t('common.loading')}</p>
+  return (
+    <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-destructive">
+      {t('common.error')}
+      <Button variant="secondary" size="sm" disabled={query.isFetching} onClick={() => query.refetch()}>{t('common.retry')}</Button>
+    </div>
+  )
+}
+
+function UserDetails({ user, online, unknownOnline, onClose, onEdit }: { user: User; online?: OnlineEntry; unknownOnline: boolean; onClose: () => void; onEdit: () => void }) {
   const { t, i18n } = useTranslation()
   const lng = i18n.language
   const qc = useQueryClient()
@@ -521,13 +623,16 @@ function UserDetails({ user, online, onClose, onEdit }: { user: User; online?: O
   const trafficSettings = useQuery({ queryKey: ['settings', 'traffic'], queryFn: api.settings.traffic })
   const [graph, setGraph] = useState<'minute' | 'day'>('minute')
   const [selectedDay, setSelectedDay] = useState<string | null>(null)
+  // Daily totals include today in the server's time zone.
+  const serverDay = traffic.data?.at(-1)?.day
+  const historyExpired = !!selectedDay && !!serverDay && !canSelect(selectedDay, traffic.data)
+  const detailed = trafficSettings.isSuccess && trafficSettings.data.detailed
   const minuteTraffic = useQuery({
     queryKey: ['traffic-minutes', user.id, selectedDay ?? 'latest'],
     queryFn: () => api.users.trafficMinutes(user.id, selectedDay ?? undefined),
-    enabled: graph === 'minute' && trafficSettings.data?.detailed === true,
-    refetchInterval: selectedDay ? false : 60_000,
+    enabled: graph === 'minute' && detailed && !historyExpired,
+    refetchInterval: minuteRefresh(selectedDay, serverDay),
   })
-  const historyExpired = selectedDay !== null && Date.parse(`${toDateInput(new Date().toISOString())}T00:00:00Z`) - Date.parse(`${selectedDay}T00:00:00Z`) > 7 * 86_400_000
   const [confirmReset, setConfirmReset] = useState(false)
   const done = () => {
     qc.invalidateQueries({ queryKey: ['users'] })
@@ -542,10 +647,11 @@ function UserDetails({ user, online, onClose, onEdit }: { user: User; online?: O
       done()
     },
   })
+  const busy = extend.isPending || reset.isPending
   const expired = user.expireAt !== null && new Date(user.expireAt) < new Date()
 
   return (
-    <Dialog open onClose={onClose} title={user.name} description={user.note || undefined}>
+    <Dialog open busy={busy} onClose={onClose} title={user.name} description={user.note || undefined}>
       <div className="max-h-[75vh] space-y-5 overflow-y-auto pr-1">
         <div className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-3">
           <div className="rounded-xl bg-muted/60 p-3">
@@ -572,11 +678,11 @@ function UserDetails({ user, online, onClose, onEdit }: { user: User; online?: O
 
         <div className="rounded-xl border p-3.5 text-sm">
           <div className="flex items-center gap-2 font-medium">
-            <OnlineDot entry={online} />
-            {online ? t('users.online') : t('users.offline')}
+            <OnlineDot entry={online} unknown={unknownOnline} />
+            {online ? t('users.online') : t(unknownOnline ? 'dashboard.onlineUnknown' : 'users.offline')}
           </div>
           <p className="mt-1 text-xs text-muted-foreground">
-            {online ? t('users.onlineIps', { ips: online.ips.join(', ') || '—' }) : t('users.offlineHint')}
+            {online ? t('users.onlineIps', { ips: online.ips.join(', ') || '—' }) : t(unknownOnline ? 'dashboard.partialOnline' : 'users.offlineHint')}
           </p>
           {online && (
             <div className="mt-2 flex gap-4 text-xs tabular-nums">
@@ -600,7 +706,7 @@ function UserDetails({ user, online, onClose, onEdit }: { user: User; online?: O
             </div>
             <div className="flex rounded-lg bg-muted p-0.5 text-xs">
               {(['minute', 'day'] as const).map((mode) => (
-                <button key={mode} type="button" onClick={() => setGraph(mode)} className={cn('rounded-md px-2.5 py-1.5 transition', graph === mode ? 'bg-card font-medium shadow-sm' : 'text-muted-foreground hover:text-foreground')}>
+                <button key={mode} type="button" aria-pressed={graph === mode} onClick={() => setGraph(mode)} className={cn('rounded-md px-2.5 py-1.5 transition', graph === mode ? 'bg-card font-medium shadow-sm' : 'text-muted-foreground hover:text-foreground')}>
                   {t(mode === 'minute' ? 'users.byMinute' : 'users.byDay')}
                 </button>
               ))}
@@ -608,19 +714,28 @@ function UserDetails({ user, online, onClose, onEdit }: { user: User; online?: O
           </div>
           <div className="mt-2">
             {graph === 'day' ? (
-              traffic.data ? (
+              traffic.isSuccess ? (
                 <>
-                  <p className="mb-3 text-xs text-muted-foreground">{t('users.selectDay')}</p>
-                  <TrafficChart data={traffic.data} height={150} onSelect={(day) => { setSelectedDay(day); setGraph('minute') }} />
+                  {detailed && <p className="mb-3 text-xs text-muted-foreground">{t('chart.selectRecent')}</p>}
+                  <TrafficChart
+                    data={traffic.data}
+                    height={150}
+                    canSelect={(day) => canSelect(day, traffic.data)}
+                    onSelect={detailed ? (day) => { setSelectedDay(day); setGraph('minute') } : undefined}
+                  />
                 </>
-              ) : <div className="h-[150px]" />
-            ) : trafficSettings.data?.detailed ? (
-              historyExpired ? (
-                <p className="rounded-xl bg-muted/60 p-3.5 text-xs text-muted-foreground">{t('users.historyExpired')}</p>
-              ) : minuteTraffic.data ? <MinuteTrafficChart key={selectedDay ?? 'latest'} data={minuteTraffic.data} height={180} /> : <div className="h-[180px]" />
-            ) : (
+              ) : <QueryNotice query={traffic} />
+            ) : !trafficSettings.isSuccess ? (
+              <QueryNotice query={trafficSettings} />
+            ) : !detailed ? (
               <p className="rounded-xl bg-muted/60 p-3.5 text-xs text-muted-foreground">{t('users.detailedOff')}</p>
-            )}
+            ) : historyExpired ? (
+              <p className="rounded-xl bg-muted/60 p-3.5 text-xs text-muted-foreground">{t('users.historyExpired')}</p>
+            ) : minuteTraffic.isSuccess && !minuteTraffic.data.length ? (
+              <p className="text-sm text-muted-foreground">{t('chart.noSamples')}</p>
+            ) : minuteTraffic.isSuccess ? (
+              <MinuteTrafficChart key={selectedDay ?? 'latest'} day={selectedDay ?? undefined} data={minuteTraffic.data} height={180} />
+            ) : <QueryNotice query={minuteTraffic} />}
           </div>
         </div>
 
@@ -628,10 +743,10 @@ function UserDetails({ user, online, onClose, onEdit }: { user: User; online?: O
           <div className="rounded-xl bg-warning-soft p-3.5 text-sm">
             <p>{t('users.resetConfirm', { used: formatBytes(user.trafficUsed, lng) })}</p>
             <div className="mt-3 flex justify-end gap-2">
-              <Button variant="secondary" size="sm" onClick={() => setConfirmReset(false)}>
+              <Button variant="secondary" size="sm" disabled={busy} onClick={() => { reset.reset(); setConfirmReset(false) }}>
                 {t('common.cancel')}
               </Button>
-              <Button variant="danger" size="sm" disabled={reset.isPending} onClick={() => reset.mutate()}>
+              <Button variant="danger" size="sm" disabled={busy} onClick={() => reset.mutate()}>
                 {t('users.resetTraffic')}
               </Button>
             </div>
@@ -642,30 +757,30 @@ function UserDetails({ user, online, onClose, onEdit }: { user: User; online?: O
               <Button
                 variant="secondary"
                 size="sm"
-                disabled={!user.expireAt || extend.isPending}
+                disabled={!user.expireAt || busy}
                 title={user.expireAt ? undefined : t('users.extendNoExpiry')}
                 onClick={() => extend.mutate()}
               >
                 <CalendarPlus className="h-4 w-4" />
                 {t('users.extend30')}
               </Button>
-              <Button variant="secondary" size="sm" disabled={user.trafficUsed === 0} onClick={() => setConfirmReset(true)}>
+              <Button variant="secondary" size="sm" disabled={busy || user.trafficUsed === 0} onClick={() => setConfirmReset(true)}>
                 <RotateCcw className="h-4 w-4" />
                 {t('users.resetTraffic')}
               </Button>
             </div>
             <div className="flex gap-2">
-              <Button variant="ghost" size="sm" disabled={extend.isPending} onClick={onEdit}>
+              <Button variant="ghost" size="sm" disabled={busy} onClick={onEdit}>
                 <Pencil className="h-4 w-4" />
                 {t('common.edit')}
               </Button>
-              <Button variant="secondary" size="sm" onClick={onClose}>
+              <Button variant="secondary" size="sm" disabled={busy} onClick={onClose}>
                 {t('common.close')}
               </Button>
             </div>
           </div>
         )}
-        {(extend.isError || reset.isError) && <p className="text-sm text-destructive">{t('common.error')}</p>}
+        {(extend.isError || reset.isError) && <p role="alert" className="text-sm text-destructive">{t('common.error')}</p>}
       </div>
     </Dialog>
   )
@@ -685,8 +800,8 @@ function SubFetches({ userId }: { userId: number }) {
   return (
     <div className="rounded-xl border p-3.5 text-sm">
       <div className="font-medium">{t('users.fetches')}</div>
-      {list.length === 0 ? (
-        <p className="mt-1 text-xs text-muted-foreground">{q.isPending ? t('common.loading') : t('users.fetchesNone')}</p>
+      {!q.isSuccess ? <QueryNotice query={q} /> : list.length === 0 ? (
+        <p className="mt-1 text-xs text-muted-foreground">{t('users.fetchesNone')}</p>
       ) : (
         <ul className="mt-1.5 space-y-1 text-xs">
           {list.slice(0, 2).map((f, i) => (

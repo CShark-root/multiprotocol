@@ -104,6 +104,64 @@ type testTransport func(*http.Request) (*http.Response, error)
 
 func (f testTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
+type onlineProbe struct {
+	agent.Adapter
+	fail bool
+}
+
+func (*onlineProbe) Name() string                                          { return "test" }
+func (*onlineProbe) Traffic(context.Context) ([]agent.TrafficDelta, error) { return nil, nil }
+func (*onlineProbe) Health(context.Context) agent.HealthStatus {
+	return agent.HealthStatus{Installed: true, Running: true}
+}
+func (p *onlineProbe) Online(context.Context) ([]agent.OnlineEntry, error) {
+	if p.fail {
+		return nil, errors.New("private diagnostic")
+	}
+	return nil, nil
+}
+
+func TestOnlinePartialOnUnchangedPolls(t *testing.T) {
+	probe := &onlineProbe{}
+	a, err := New(t.TempDir(), Config{URL: "https://example.org", Token: "secret"}, agent.New(probe), slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	polls := 0
+	a.client.Transport = testTransport(func(req *http.Request) (*http.Response, error) {
+		body, err := io.ReadAll(req.Body)
+		if err != nil || strings.Contains(string(body), "private diagnostic") {
+			t.Fatal("invalid report", err)
+		}
+		// v0.1.52 and v0.1.53 use a permissive JSON decoder on the sync route.
+		var legacy struct {
+			Online map[string]agent.OnlineEntry `json:"online"`
+		}
+		if err := json.Unmarshal(body, &legacy); err != nil || legacy.Online == nil {
+			t.Fatal("missing online snapshot for legacy panel", err)
+		}
+		var msg nodeproto.SyncRequest
+		if err := json.Unmarshal(body, &msg); err != nil || msg.OnlinePartial != probe.fail || msg.Fresh != (polls == 0) {
+			t.Fatalf("wrong status on poll %d: %v", polls, err)
+		}
+		if strings.Contains(string(body), `"onlinePartial"`) != probe.fail {
+			t.Fatal("partial status must only be sent on failure")
+		}
+		polls++
+		probe.fail = polls == 1 || polls == 2
+		if polls == 4 {
+			cancel()
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})
+	a.Run(ctx)
+	if polls != 4 {
+		t.Fatalf("got %d polls", polls)
+	}
+}
+
 func TestRetryPersistedTraffic(t *testing.T) {
 	dir := t.TempDir()
 	cfg := Config{URL: "https://example.org", Token: "secret"}

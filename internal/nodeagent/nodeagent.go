@@ -217,10 +217,11 @@ func (a *Agent) Run(ctx context.Context) {
 				persisted = true
 			}
 		}
-		online, _ := a.agent.Online(ctx)
+		online, onlineErr := a.agent.Online(ctx)
 		req := nodeproto.SyncRequest{
 			AgentVersion: version.Version, Health: a.agent.Health(ctx), Online: online,
-			Traffic: batch.Traffic, TrafficID: batch.ID, CommandReceipts: true, CommandAck: a.commandAck,
+			OnlinePartial: onlineErr != nil,
+			Traffic:       batch.Traffic, TrafficID: batch.ID, CommandReceipts: true, CommandAck: a.commandAck,
 			XrayAPI: a.cfg.XrayAPI, Applied: a.applied, ApplyError: a.applyErr, Files: a.localSums(), Fresh: fresh,
 		}
 		resp, err := a.sync(ctx, req)

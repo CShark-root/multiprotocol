@@ -24,9 +24,10 @@ export function onUnauthorized(fn: () => void) {
   unauthorizedHandler = fn
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const res = await fetch(basePath + 'api/' + path, {
     method,
+    signal,
     // Always JSON: the server rejects other content types on writes (CSRF guard).
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -43,6 +44,16 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 }
 
 export type Admin = { id: number; username: string }
+export type DnsCheck = {
+  domain: string
+  type: 'A' | 'AAAA'
+  results: {
+    provider: 'system' | 'cloudflare' | 'google' | 'quad9'
+    elapsedMs: number
+    status: 'ok' | 'noRecord' | 'timeout' | 'canceled' | 'tls' | 'network' | 'unreachable' | 'refused' | 'http' | 'invalid' | 'resolver'
+    answers: string[]
+  }[]
+}
 export type AuthState = { setupRequired: boolean; migrationAvailable?: boolean; authenticated: boolean; admin?: Admin }
 
 export type UserStatus = 'active' | 'disabled' | 'expired' | 'limited' | 'throttled'
@@ -84,8 +95,8 @@ export type UserInput = {
 }
 
 export type OnlineEntry = { userId: number; ips: string[]; connections: number; upBps: number; downBps: number }
-export type DayTraffic = { day: string; bytes: number }
-export type MinuteTraffic = { minute: number; up: number; down: number }
+export type DayTraffic = { day: string; bytes: number; inMinuteWindow?: boolean }
+export type MinuteTraffic = { minute: number; up: number; down: number; offset?: number }
 export type TrafficSettings = { detailed: boolean }
 
 export type Outbound = 'direct' | 'block' | 'warp' | 'ipv4' | `out:${string}`
@@ -137,6 +148,15 @@ export type RoutingSettings = {
   geoState: { lastCheck: string; lastUpdate: string; lastError: string; lastSource: string; files: { name: string; size: number; modified: string }[] }
 }
 export type Trace = { ip: string; country: string; warp: string; latencyMs: number }
+export type RouteQuery = {
+  target: string; resolved: string; network: 'tcp' | 'udp'; port: number
+  core: 'xray' | 'singbox' | 'hysteria'; node: number; user: number; bitTorrent: boolean
+}
+export type RouteResult = {
+  steps: { index: number; rule: string; exit: Outbound; reason: '' | 'geo' | 'address' | 'user' }[]
+  dns: string; dnsMode: '' | 'main' | 'extra' | 'hosts' | 'geo'
+  strategy: RoutingSettings['dns']['strategy']; remoteWarp: boolean; skipped: number
+}
 
 export type DomainInfo = {
   name: string
@@ -314,7 +334,20 @@ export type InboundSuggest = {
   publicHost: string
 }
 
+export type SubscriptionPreviewRow = {
+  inboundId: number
+  remark: string
+  protocol: Protocol
+  transport: Transport
+  reason?: 'disabled' | 'hidden' | 'quota' | 'separate' | 'invalid'
+  links: boolean
+  singbox: boolean
+  mihomo: boolean
+}
+
 export type UserLinks = {
+  status?: UserStatus
+  preview?: SubscriptionPreviewRow[]
   subscriptionUrl: string
   singboxUrl: string
   clashUrl: string
@@ -322,6 +355,20 @@ export type UserLinks = {
   overLan: boolean
   links: { inboundId: number; remark: string; protocol: Protocol; transport: Transport; apps: AppFamily[]; url: string; inSub: boolean; wireguard?: string }[]
 }
+
+export type ServerHistoryPeriod = '1h' | '6h' | '24h' | '7d' | '30d'
+export type ServerHistoryBucket = {
+  start: number
+  count: number
+  restarts: number
+  load: number | null
+  memory: number | null
+  disk: number | null
+  rx: number | null
+  tx: number | null
+  uptime: number | null
+}
+export type ServerHistory = { from: number; end: number; step: number; buckets: ServerHistoryBucket[] }
 
 export type SystemInfo = {
   version: string
@@ -369,6 +416,7 @@ export type ServerNode = {
   createdAt: string
   lastSeen: string
   online: boolean
+  onlinePartial?: boolean
   agentVersion?: string
   health?: NonNullable<SystemInfo['localAgent']>
   inSync: boolean
@@ -432,9 +480,9 @@ export const api = {
     traffic: () => request<TrafficSettings>('GET', 'settings/traffic'),
     saveTraffic: (settings: TrafficSettings) => request<TrafficSettings>('PUT', 'settings/traffic', settings),
   },
-  logs: (f: LogFilter) => request<LogEntry[]>('GET', 'logs' + query({ ...f, limit: 300 })),
-  events: (before?: number) => request<PanelEvent[]>('GET', 'events' + query({ before, limit: 100 })),
-  audit: (before?: number) => request<AuditRecord[]>('GET', 'audit' + query({ before, limit: 100 })),
+  logs: (f: LogFilter, limit = 300) => request<LogEntry[]>('GET', 'logs' + query({ ...f, limit })),
+  events: (before?: number, limit = 100) => request<PanelEvent[]>('GET', 'events' + query({ before, limit })),
+  audit: (before?: number, limit = 100) => request<AuditRecord[]>('GET', 'audit' + query({ before, limit })),
   authState: () => request<AuthState>('GET', 'auth/state'),
   setup: (username: string, password: string) =>
     request<{ admin: Admin }>('POST', 'auth/setup', { username, password }),
@@ -442,6 +490,8 @@ export const api = {
     request<{ admin: Admin }>('POST', 'auth/login', code ? { username, password, code } : { username, password }),
   logout: () => request<void>('POST', 'auth/logout'),
   system: () => request<SystemInfo>('GET', 'system'),
+  serverHistory: (node: number, period: ServerHistoryPeriod) =>
+    request<ServerHistory>('GET', 'system/history' + query({ node: String(node), period })),
   nodes: {
     list: () => request<ServerNode[]>('GET', 'nodes'),
     create: (name: string, host: string) => request<{ node: ServerNode; command: string }>('POST', 'nodes', { name, host }),
@@ -486,9 +536,22 @@ export const api = {
   restoreStatus: () => request<{ enabled: boolean; status: string; at: number; totp: boolean }>('GET', 'system/restore'),
   restartCores: () => request<void>('POST', 'system/restart-cores', {}),
   reboot: (password: string) => request<{ rebooting: boolean }>('POST', 'system/reboot', { password }),
-  online: () => request<OnlineEntry[]>('GET', 'online'),
+  online: async () => {
+    const data = await request<OnlineEntry[] | { entries: OnlineEntry[]; partial: boolean }>('GET', 'online?status=1')
+    return Array.isArray(data) ? { entries: data, partial: false } : data
+  },
   routing: {
+    checkDNS: (domain: string, type: DnsCheck['type'], signal: AbortSignal) =>
+      request<DnsCheck>('POST', 'routing/dns/check', { domain, type }, signal),
     get: () => request<RoutingSettings>('GET', 'routing'),
+    preview: (query: RouteQuery, draft?: RoutingSettings) =>
+      request<{ saved: RouteResult; draft?: RouteResult }>('POST', 'routing/preview', {
+        query,
+        draft: draft && {
+          presets: draft.presets, rules: draft.rules.map(({ support: _support, ...rule }) => rule),
+          dns: draft.dns, warpMode: draft.warp.mode, exits: draft.outbounds.map(o => o.id).filter(Boolean),
+        },
+      }),
     save: (s: RoutingSettings) =>
       request<RoutingSettings>('PUT', 'routing', {
         presets: s.presets,
@@ -502,8 +565,8 @@ export const api = {
     registerWarp: (transport: 'wireguard' | 'masque') => request<RoutingSettings>('POST', 'routing/warp', { transport }),
     warpLicense: (license: string) => request<RoutingSettings>('POST', 'routing/warp/license', { license }),
     deleteWarp: () => request<RoutingSettings>('DELETE', 'routing/warp'),
-    history: () => request<{ at: string; changed: string[] }[]>('GET', 'routing/history'),
-    rollback: (i: number) => request<RoutingSettings>('POST', 'routing/history/' + i + '/restore', {}),
+    history: () => request<{ id: string; at: string; changed: string[] }[]>('GET', 'routing/history'),
+    rollback: (i: number, id: string) => request<RoutingSettings>('POST', 'routing/history/' + i + '/restore' + query({ id }), {}),
     checkOutbound: (id: string) => request<{ trace?: Trace; error?: string }>('POST', `routing/outbounds/${id}/check`, {}),
     checkWarp: () => request<{ direct: Trace; warp?: Trace; error?: string }>('POST', 'routing/warp/check', {}),
     updateGeo: () => request<{ changed: boolean }>('POST', 'routing/geo/update', {}),
@@ -511,6 +574,7 @@ export const api = {
     geoCodes: (q: string) => request<string[]>('GET', 'routing/geo/codes?q=' + encodeURIComponent(q)),
   },
   trafficByDay: (days = 30) => request<DayTraffic[]>('GET', `stats/traffic?days=${days}`),
+  trafficMinutes: (day: string) => request<MinuteTraffic[]>('GET', `stats/traffic/minutes?day=${encodeURIComponent(day)}`),
   users: {
     list: () => request<User[]>('GET', 'users'),
     create: (input: UserInput) => request<User>('POST', 'users', input),

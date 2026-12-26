@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import { Link } from '@tanstack/react-router'
 import { useTranslation } from 'react-i18next'
 import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -28,6 +29,8 @@ import {
   type User,
 } from '@/lib/api'
 import { cn, formatBytes } from '@/lib/utils'
+import { RoutePreview } from '@/components/RoutePreview'
+import { DnsDiagnostics } from '@/components/DnsDiagnostics'
 import { Badge, Button, Dialog, Field, Input, PageHeader, Select, Switch, Tabs, useSavedTab, Section } from '@/components/ui'
 
 const outbounds: Outbound[] = ['direct', 'block', 'warp', 'ipv4']
@@ -129,6 +132,7 @@ export function RoutingPage() {
           )}
           {tab === 'rules' && (
             <>
+              <RoutePreview saved={base ?? s} draft={dirty ? s : undefined} users={users.data ?? []} />
               <RulesCard s={s} edit={edit} users={users.data ?? []} />
               <GeoCard s={s} edit={edit} />
             </>
@@ -698,6 +702,8 @@ function DnsCard({ s, edit, raw, setRaw }: CardProps & { raw: string | null; set
         </div>
       )}
 
+      <DnsDiagnostics />
+
       <div className="mt-5 border-t pt-4">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div>
@@ -989,7 +995,7 @@ function OutboundsCard({ s, edit }: CardProps) {
                   <div className="min-w-0 flex-[1_1_10rem]">
                     <div className="text-sm font-medium wrap-anywhere">{o.name}</div>
                     <div className="truncate font-mono text-xs text-muted-foreground">{o.server ? t('routing.outsViaServer', { name: serverName(o.server) }) : o.summary || t('routing.outsUnsaved')}</div>
-                    {node && !node.online && <p className="mt-1 text-xs text-warning">{t('routing.nodeOffline')}</p>}
+                    {node && !node.online && <Link to="/nodes" hash={`node-${node.id}`} className="mt-1 block text-xs text-warning underline">{t('routing.nodeOffline')}</Link>}
                     {o.server === 'main' && <p className="mt-1 text-xs text-muted-foreground">{t('routing.mainCheck')}</p>}
                   </div>
                   {o.id && (
@@ -1111,10 +1117,16 @@ function HistoryCard({ onServer, dirty }: { onServer: (d: RoutingSettings) => vo
   const { t, i18n } = useTranslation()
   const qc = useQueryClient()
   const q = useQuery({ queryKey: ['routing', 'history'], queryFn: api.routing.history })
-  const [confirm, setConfirm] = useState<number | null>(null)
+  const [confirm, setConfirm] = useState<string | null>(null)
   const restore = useMutation({
     mutationKey: ['routing-write'],
-    mutationFn: (i: number) => api.routing.rollback(i),
+    mutationFn: ({ index, id }: { index: number; id: string }) => api.routing.rollback(index, id),
+    onError: (error) => {
+      if (error instanceof ApiError && error.code === 'history_changed') {
+        setConfirm(null)
+        q.refetch()
+      }
+    },
     onSuccess: (d) => {
       onServer(d)
       setConfirm(null)
@@ -1125,30 +1137,30 @@ function HistoryCard({ onServer, dirty }: { onServer: (d: RoutingSettings) => vo
   return (
     <Section icon={<History className="h-5 w-5" />} title={t('routing.history')} hint={t('routing.historyHint')}>
       {dirty && <p className="mb-3 text-sm text-muted-foreground">{t('routing.resolveDraft')}</p>}
-      {restore.isError && <p role="alert" className="mb-3 text-sm text-destructive">{restore.error.message}</p>}
+      {restore.isError && <p role="alert" className="mb-3 text-sm text-destructive">{restore.error instanceof ApiError && restore.error.code === 'history_changed' ? t('auditFix.historyChanged') : restore.error.message}</p>}
       {q.isPending ? <p>{t('common.loading')}</p> : q.isError ? (
         <Button size="sm" variant="secondary" onClick={() => q.refetch()}>{t('common.retry')}</Button>
       ) : list.length === 0 ? (
         <p className="text-sm text-muted-foreground">{t('routing.historyEmpty')}</p>
       ) : (
         <ul className="divide-y rounded-xl border">
-          {list.slice(0, 8).map((v, i) => (
-            <li key={v.at} className="flex flex-wrap items-center justify-between gap-2 p-3 text-sm">
+          {list.map((v, i) => (
+            <li key={v.id} className="flex flex-wrap items-center justify-between gap-2 p-3 text-sm">
               <div>
                 <div>{new Date(v.at).toLocaleString(i18n.language, { dateStyle: 'medium', timeStyle: 'short' })}</div>
                 <div className="text-xs text-muted-foreground">{t('routing.historyChanged', { list: v.changed.map((c) => t(`routing.sections.${c}`)).join(', ') })}</div>
               </div>
-              {confirm === i ? (
+              {confirm === v.id ? (
                 <div className="flex gap-2">
                   <Button size="sm" variant="secondary" onClick={() => setConfirm(null)}>
                     {t('common.cancel')}
                   </Button>
-                  <Button size="sm" disabled={dirty || restore.isPending} onClick={() => restore.mutate(i)}>
+                  <Button size="sm" disabled={dirty || restore.isPending} onClick={() => restore.mutate({ index: i, id: v.id })}>
                     {t('routing.historyRestore')}
                   </Button>
                 </div>
               ) : (
-                <Button size="sm" variant="ghost" disabled={dirty} onClick={() => setConfirm(i)}>
+                <Button size="sm" variant="ghost" disabled={dirty || !v.id || q.isFetching} onClick={() => { restore.reset(); setConfirm(v.id) }}>
                   {t('routing.historyRestore')}
                 </Button>
               )}

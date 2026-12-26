@@ -17,6 +17,7 @@ const Path = "/node-api/v1"
 const MaxWait = 25
 
 type SyncRequest struct {
+	OnlinePartial   bool                         `json:"onlinePartial,omitempty"`
 	CommandReceipts bool                         `json:"commandReceipts,omitempty"`
 	CommandAck      string                       `json:"commandAck,omitempty"`
 	TrafficID       string                       `json:"trafficId,omitempty"` // Stable until the panel acknowledges this batch.

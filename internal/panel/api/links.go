@@ -47,11 +47,18 @@ func (s *server) userLinks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	links := []linkDTO{}
+	preview := make([]subscription.Preview, 0, len(inbounds))
+	status := service.StatusOf(u, time.Now())
 	for _, ib := range inbounds {
-		if ib.Protocol == "hysteria2" && u.QuotaExceeded() && u.QuotaAction == "throttle" {
-			continue
+		var link string
+		enabled := ib.Enabled && !subscription.ExcludedByQuota(ib, u)
+		if enabled {
+			link = subscription.Link(ib, u, s.PublicHost)
 		}
-		if ib.Enabled {
+		if status == service.StatusActive || status == service.StatusThrottled {
+			preview = append(preview, subscription.PreviewInbound(ib, u, s.PublicHost, link != ""))
+		}
+		if enabled {
 			var profile string
 			if ib.Protocol == "wireguard" {
 				profile, err = subscription.WireGuardConfig(ib, u, s.PublicHost)
@@ -63,7 +70,7 @@ func (s *server) userLinks(w http.ResponseWriter, r *http.Request) {
 			links = append(links, linkDTO{
 				WireGuard: profile,
 				InboundID: ib.ID, Remark: ib.Remark, Protocol: ib.Protocol, Transport: ib.Transport,
-				Apps: service.ClientApps(ib.Protocol, ib.Transport), URL: subscription.Link(ib, u, s.PublicHost), InSub: u.InSubscription(ib.ID),
+				Apps: service.ClientApps(ib.Protocol, ib.Transport), URL: link, InSub: u.InSubscription(ib.ID),
 			})
 		}
 	}
@@ -75,6 +82,8 @@ func (s *server) userLinks(w http.ResponseWriter, r *http.Request) {
 		"xrayUrl":         sub + "?format=links",
 		"overLan":         s.SubOverLAN, // plain HTTP, test VM only
 		"links":           links,
+		"preview":         preview,
+		"status":          status,
 	})
 }
 
@@ -160,7 +169,7 @@ func NewSubscription(d SubscriptionDeps) http.Handler {
 		}
 		inbounds := all[:0]
 		for _, ib := range all {
-			if ib.Protocol == "hysteria2" && u.QuotaExceeded() && u.QuotaAction == "throttle" {
+			if subscription.ExcludedByQuota(ib, u) {
 				continue
 			}
 			if u.InSubscription(ib.ID) {

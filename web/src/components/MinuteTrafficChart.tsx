@@ -2,13 +2,14 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent
 import { useTranslation } from 'react-i18next'
 import type { MinuteTraffic } from '@/lib/api'
 import { formatBytes } from '@/lib/utils'
+import { completeDay, minuteTicks, wallClock, zoneLabel } from '@/lib/minuteChart'
 
 const LEFT = 58
 const RIGHT = 12
 const BOTTOM = 24
 const TOP = 12
 
-export function MinuteTrafficChart({ data, height = 190 }: { data: MinuteTraffic[]; height?: number }) {
+export function MinuteTrafficChart({ data, day, height = 190 }: { data: MinuteTraffic[]; day?: string; height?: number }) {
   const { t, i18n } = useTranslation()
   const lng = i18n.language
   const wrap = useRef<HTMLDivElement>(null)
@@ -40,8 +41,17 @@ export function MinuteTrafficChart({ data, height = 190 }: { data: MinuteTraffic
   const points = totals.map((v, i) => `${x(i).toFixed(2)},${y(v).toFixed(2)}`).join(' ')
   const area = visible.length ? `M${x(0)},${TOP + plotH}L${points.replaceAll(' ', 'L')}L${x(visible.length - 1)},${TOP + plotH}Z` : ''
   const line = visible.length ? `M${points.replaceAll(' ', 'L')}` : ''
-  const time = (minute: number, long = false) => new Date(minute * 1000).toLocaleString(lng, long ? { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' } : { hour: '2-digit', minute: '2-digit' })
-  const labelEvery = Math.max(1, Math.floor(visible.length / Math.max(1, Math.floor(plotW / 90))))
+  const clock = { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' } as const
+  const short = new Intl.DateTimeFormat(lng, clock)
+  const full = new Intl.DateTimeFormat(lng, { ...clock, day: 'numeric', month: 'short' })
+  const first = visible.at(0)
+  const last = visible.at(-1)
+  const differentOffsets = first?.offset !== last?.offset
+  const time = (p: MinuteTraffic, long = false) => {
+    const value = (long ? full : short).format(wallClock(p))
+    return long && differentOffsets && p.offset !== undefined ? value + ' ' + zoneLabel(p.offset) : value
+  }
+  const ticks = minuteTicks(visible.length, plotW)
   const shown = active === null ? null : visible[active]
   const nonzero = visible.filter((p) => p.up + p.down > 0).reverse()
 
@@ -78,10 +88,18 @@ export function MinuteTrafficChart({ data, height = 190 }: { data: MinuteTraffic
             onClick={() => setRangeMinutes(minutes)}
             className={rangeMinutes === minutes ? 'rounded-md bg-accent px-2 py-1 text-xs font-medium text-accent-foreground' : 'rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-muted hover:text-foreground'}
           >
-            {minutes === 1440 && data.length !== 1440 ? t('chart.fullDay') : t(`chart.${label}`)}
+            {minutes === 1440 && day ? t(completeDay(data, day) ? 'chart.fullDay' : 'chart.availableRange') : t(`chart.${label}`)}
           </button>
         ))}
       </div>
+      {first && last && (
+        <p className="mb-2 text-xs text-muted-foreground tabular-nums">
+          {first.offset === undefined ? t('chart.localTime') : t('chart.serverTime')}{' '}
+          {time(first)}–{time(last)}
+          {first.offset !== undefined && ' ' + zoneLabel(first.offset)}
+          {differentOffsets && last.offset !== undefined && ' → ' + zoneLabel(last.offset)}
+        </p>
+      )}
       {table ? (
         <div className="max-h-64 overflow-y-auto rounded-xl border">
           {nonzero.length === 0 ? <p className="p-4 text-sm text-muted-foreground">{t('chart.emptyMinute')}</p> : (
@@ -90,7 +108,7 @@ export function MinuteTrafficChart({ data, height = 190 }: { data: MinuteTraffic
                 <tr><th className="px-3 py-2 font-medium">{t('chart.minute')}</th><th className="px-3 py-2 text-right font-medium">↓</th><th className="px-3 py-2 text-right font-medium">↑</th></tr>
               </thead>
               <tbody>{nonzero.map((p) => (
-                <tr key={p.minute} className="border-t tabular-nums"><td className="px-3 py-1.5">{time(p.minute, true)}</td><td className="px-3 py-1.5 text-right">{formatBytes(p.down, lng)}</td><td className="px-3 py-1.5 text-right">{formatBytes(p.up, lng)}</td></tr>
+                <tr key={p.minute} className="border-t tabular-nums"><td className="px-3 py-1.5">{time(p, true)}</td><td className="px-3 py-1.5 text-right">{formatBytes(p.down, lng)}</td><td className="px-3 py-1.5 text-right">{formatBytes(p.up, lng)}</td></tr>
               ))}</tbody>
             </table>
           )}
@@ -98,18 +116,23 @@ export function MinuteTrafficChart({ data, height = 190 }: { data: MinuteTraffic
       ) : (
         <div ref={wrap} className="relative" style={{ height }}>
           {width > 0 && visible.length > 0 && (
-            <svg width={width} height={height} role="img" tabIndex={0} aria-label={t('users.traffic24')} className="block touch-none rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring" onPointerMove={pick} onPointerLeave={() => setActive(null)} onKeyDown={onKey} onBlur={() => setActive(null)}>
+            <svg width={width} height={height} role="img" tabIndex={0}
+              aria-label={day ? t('chart.minuteDay', { day }) : t('users.traffic24')}
+              className="block touch-pan-y touch-pinch-zoom rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              onPointerDown={pick} onPointerMove={pick} onPointerCancel={() => setActive(null)}
+              onPointerLeave={e => { if (e.pointerType === 'mouse') setActive(null) }}
+              onKeyDown={onKey} onBlur={() => setActive(null)}>
               <defs><linearGradient id={gradient} x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="var(--chart)" stopOpacity="0.38" /><stop offset="100%" stopColor="var(--chart)" stopOpacity="0.03" /></linearGradient></defs>
               {[0, max / 2, max].map((v) => <g key={v}><line x1={LEFT} x2={width} y1={y(v)} y2={y(v)} stroke="var(--border)" shapeRendering="crispEdges" /><text x={LEFT - 7} y={y(v)} dy="0.32em" textAnchor="end" className="fill-muted-foreground text-[10px] tabular-nums">{formatBytes(v, lng)}</text></g>)}
               <path d={area} fill={`url(#${gradient})`} />
               <path d={line} fill="none" stroke="var(--chart)" strokeWidth="1.6" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
-              {visible.map((p, i) => (i % labelEvery === 0 || i === visible.length - 1) && <text key={p.minute} x={x(i)} y={height - 5} textAnchor={i === 0 ? 'start' : i === visible.length - 1 ? 'end' : 'middle'} className="fill-muted-foreground text-[10px]">{time(p.minute)}</text>)}
+              {ticks.map(i => <text key={visible[i].minute} x={x(i)} y={height - 5} textAnchor={i === 0 ? 'start' : i === visible.length - 1 ? 'end' : 'middle'} className="fill-muted-foreground text-[10px]">{time(visible[i])}</text>)}
               {shown && active !== null && <g><line x1={x(active)} x2={x(active)} y1={TOP} y2={TOP + plotH} stroke="var(--chart)" strokeDasharray="3 3" /><circle cx={x(active)} cy={y(totals[active])} r="3.5" fill="var(--chart)" stroke="var(--card)" strokeWidth="2" /></g>}
             </svg>
           )}
           {shown && active !== null && (
             <div className="pointer-events-none absolute top-0 z-10 min-w-36 -translate-x-1/2 rounded-lg border bg-card px-3 py-2 text-xs shadow-md" style={{ left: Math.min(Math.max(x(active), 82), width - 82) }}>
-              <div className="mb-1 text-muted-foreground tabular-nums">{time(shown.minute, true)}</div>
+              <div className="mb-1 text-muted-foreground tabular-nums">{time(shown, true)}</div>
               <div className="font-semibold tabular-nums">{formatBytes(shown.up + shown.down, lng)}</div>
               <div className="mt-0.5 flex gap-3 text-muted-foreground tabular-nums"><span>↓ {formatBytes(shown.down, lng)}</span><span>↑ {formatBytes(shown.up, lng)}</span></div>
             </div>

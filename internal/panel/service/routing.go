@@ -441,6 +441,18 @@ func (r *Routing) Compile(ctx context.Context) (compile.Routing, error) {
 	return compile.NewRouting(s, r.hysteriaGeo(key, sites, ips), has, siteMap, ipMap), nil
 }
 
+// PreviewRouting borrows only current, immutable geo tables. A draft can
+// reference new categories. Leave those unknown instead of guessing a match
+// or rebuilding the production cache and the Hysteria files on each click.
+func (r *Routing) PreviewRouting(s routing.Settings) compile.Routing {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cacheKey != "" && strings.HasPrefix(r.cacheKey, r.fileKey()+"|") {
+		return compile.NewRouting(s, "", nil, r.cacheSite, r.cacheIP)
+	}
+	return compile.NewRouting(s, "", nil, nil, nil)
+}
+
 func joinKey(sites, ips []string) string {
 	k := ""
 	for _, s := range sites {
@@ -582,6 +594,16 @@ type RoutingVersion struct {
 	Settings routing.Settings `json:"settings"`
 }
 
+// ID also works for snapshots written before version checks were introduced.
+// Include the contents because two saves can share a timestamp.
+func (v RoutingVersion) ID() string {
+	b, _ := json.Marshal(v)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+var ErrHistoryChanged = errors.New("routing history changed")
+
 // sections compares the parts of the settings an admin edits.
 func sections(a, b routing.Settings) []string {
 	var out []string
@@ -639,12 +661,16 @@ func (r *Routing) History(ctx context.Context) []RoutingVersion {
 
 // Rollback brings version i back. WARP and the bridges are live resources,
 // not settings, so they stay as they are now.
-func (r *Routing) Rollback(ctx context.Context, adminID int64, i int) (routing.Settings, error) {
+func (r *Routing) Rollback(ctx context.Context, adminID int64, i int, expectedID string) (routing.Settings, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	list := r.History(ctx)
 	if i < 0 || i >= len(list) {
 		return routing.Settings{}, store.ErrNotFound
+	}
+	// Check under the same lock as the write, never against a stale list.
+	if list[i].ID() != expectedID {
+		return routing.Settings{}, ErrHistoryChanged
 	}
 	old := list[i].Settings
 	cur, err := r.Get(ctx)

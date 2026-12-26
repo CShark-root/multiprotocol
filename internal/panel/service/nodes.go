@@ -46,16 +46,17 @@ type nodeState struct {
 	files   map[string]string // путь относительно dataDir → sha256
 	ready   bool              // желаемое состояние уже собрано
 
-	rates        map[string]UserRate
-	rateSampleAt time.Time
-	online       map[string]agent.OnlineEntry
-	health       agent.NodeHealth
-	version      string
-	xrayAPI      string
-	applied      string
-	applyErr     string
-	seen         time.Time
-	down         bool // уже сообщили, что узел пропал
+	rates         map[string]UserRate
+	rateSampleAt  time.Time
+	online        map[string]agent.OnlineEntry
+	onlinePartial bool
+	health        agent.NodeHealth
+	version       string
+	xrayAPI       string
+	applied       string
+	applyErr      string
+	seen          time.Time
+	down          bool // уже сообщили, что узел пропал
 
 	wake chan struct{} // будит ждущий sync
 }
@@ -320,6 +321,7 @@ func (n *Nodes) Sync(ctx context.Context, token string, req nodeproto.SyncReques
 	}
 	if req.Online != nil {
 		s.online = req.Online
+		s.onlinePartial = req.OnlinePartial
 	}
 	s.health, s.version, s.applied, s.applyErr = req.Health, req.AgentVersion, req.Applied, req.ApplyError
 	newAPI := req.XrayAPI != s.xrayAPI
@@ -462,13 +464,26 @@ func (n *Nodes) Rates() map[int64]UserRate {
 
 // Online — кто подключён к узлам, которые сейчас на связи.
 func (n *Nodes) Online() map[string]agent.OnlineEntry {
+	out, _ := MergeOnlineStatus(nil, n)
+	return out
+}
+
+// MergeOnlineStatus takes entries and completeness from the same locked snapshot.
+func MergeOnlineStatus(out map[string]agent.OnlineEntry, n *Nodes) (map[string]agent.OnlineEntry, bool) {
+	if n == nil {
+		return out, false
+	}
+	if out == nil {
+		out = map[string]agent.OnlineEntry{}
+	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	out := map[string]agent.OnlineEntry{}
+	partial := false
 	for _, s := range n.states {
 		if n.now().Sub(s.seen) > nodeOffline {
 			continue
 		}
+		partial = partial || s.onlinePartial
 		for k, e := range s.online {
 			cur := out[k]
 			cur.Email = e.Email
@@ -481,18 +496,19 @@ func (n *Nodes) Online() map[string]agent.OnlineEntry {
 			out[k] = cur
 		}
 	}
-	return out
+	return out, partial
 }
 
 // NodeStatus — узел для вкладки «Серверы».
 type NodeStatus struct {
 	store.Node
-	Online       bool              `json:"online"`
-	AgentVersion string            `json:"agentVersion,omitempty"`
-	Health       *agent.NodeHealth `json:"health,omitempty"`
-	InSync       bool              `json:"inSync"`
-	ApplyError   string            `json:"applyError,omitempty"`
-	Users        int               `json:"users"` // сколько пользователей подключено
+	Online        bool              `json:"online"`
+	AgentVersion  string            `json:"agentVersion,omitempty"`
+	Health        *agent.NodeHealth `json:"health,omitempty"`
+	InSync        bool              `json:"inSync"`
+	ApplyError    string            `json:"applyError,omitempty"`
+	Users         int               `json:"users"` // сколько пользователей подключено
+	OnlinePartial bool              `json:"onlinePartial,omitempty"`
 }
 
 func (n *Nodes) List(ctx context.Context) ([]NodeStatus, error) {
@@ -516,6 +532,7 @@ func (n *Nodes) List(ctx context.Context) ([]NodeStatus, error) {
 			ns.InSync = ns.Online && s.ready && s.applied == s.hash && s.applyErr == ""
 			ns.ApplyError = s.applyErr
 			ns.Users = len(s.online)
+			ns.OnlinePartial = ns.Online && s.onlinePartial
 		}
 		out = append(out, ns)
 	}
@@ -566,22 +583,6 @@ func JoinCode(url, token, pin string) string {
 
 // MergeOnline добавляет к m тех, кто подключён к узлам.
 func MergeOnline(m map[string]agent.OnlineEntry, nodes *Nodes) map[string]agent.OnlineEntry {
-	if nodes == nil {
-		return m
-	}
-	if m == nil {
-		m = map[string]agent.OnlineEntry{}
-	}
-	for k, e := range nodes.Online() {
-		cur := m[k]
-		cur.Email = e.Email
-		cur.Connections += e.Connections
-		for _, ip := range e.IPs {
-			if !slices.Contains(cur.IPs, ip) {
-				cur.IPs = append(cur.IPs, ip)
-			}
-		}
-		m[k] = cur
-	}
+	m, _ = MergeOnlineStatus(m, nodes)
 	return m
 }

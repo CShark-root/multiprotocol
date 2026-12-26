@@ -24,43 +24,50 @@ type onlineDTO struct {
 // onlineCache keeps the cores from being asked more than once every few
 // seconds when several panel tabs poll at the same time.
 type onlineCache struct {
-	mu   sync.Mutex
-	at   time.Time
-	list []onlineDTO
+	mu      sync.Mutex
+	at      time.Time
+	list    []onlineDTO
+	partial bool
 }
 
 const onlineTTL = 3 * time.Second
 
 func (s *server) online(w http.ResponseWriter, r *http.Request) {
-	list, err := s.onlineNow(r)
-	if err != nil {
-		s.Logger.Warn("online users", "err", err)
+	list, partial := s.onlineNow(r)
+	// Legacy clients expect a bare array. Do not expose core errors or IPs
+	// from diagnostics in the status field.
+	if r.URL.Query().Get("status") == "1" {
+		writeJSON(w, http.StatusOK, map[string]any{"entries": list, "partial": partial})
+		return
 	}
 	writeJSON(w, http.StatusOK, list)
 }
 
 // onlineNow returns who is connected right now. A core that fails to answer
 // is logged and skipped, so one broken core does not hide the others.
-func (s *server) onlineNow(r *http.Request) ([]onlineDTO, error) {
+func (s *server) onlineNow(r *http.Request) ([]onlineDTO, bool) {
 	if s.Agent == nil && s.Nodes == nil {
-		return []onlineDTO{}, nil
+		return []onlineDTO{}, false
 	}
 	c := s.onlineCache
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if time.Since(c.at) < onlineTTL && c.list != nil {
 		s.applyOnlineRates(c.list)
-		return slices.Clone(c.list), nil
+		return slices.Clone(c.list), c.partial
 	}
 	var m map[string]agent.OnlineEntry
 	var err error
 	if s.Agent != nil {
 		m, err = s.Agent.Online(r.Context())
 	}
-	m = service.MergeOnline(m, s.Nodes)
-	c.list, c.at = toOnlineDTO(m), time.Now()
+	m, remotePartial := service.MergeOnlineStatus(m, s.Nodes)
+	if err != nil {
+		s.Logger.Warn("online users", "err", err)
+	}
+	c.list, c.at, c.partial = toOnlineDTO(m), time.Now(), err != nil || remotePartial
 	s.applyOnlineRates(c.list)
-	return slices.Clone(c.list), err
+	return slices.Clone(c.list), c.partial
 }
 
 func (s *server) applyOnlineRates(list []onlineDTO) {
@@ -94,6 +101,10 @@ func (s *server) trafficStats(w http.ResponseWriter, r *http.Request) {
 	s.writeDaily(w, r, 0)
 }
 
+func (s *server) trafficMinutes(w http.ResponseWriter, r *http.Request) {
+	s.writeMinutes(w, r, 0)
+}
+
 func (s *server) userTraffic(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(w, r)
 	if !ok {
@@ -115,6 +126,15 @@ func (s *server) userTrafficMinutes(w http.ResponseWriter, r *http.Request) {
 		s.handleError(w, r, err)
 		return
 	}
+	s.writeMinutes(w, r, id)
+}
+
+// A 168-hour window may reach an eighth prior calendar date across a DST change.
+func minuteCutoff(now time.Time) time.Time {
+	return now.Truncate(time.Minute).Add(time.Minute - 7*24*time.Hour)
+}
+
+func (s *server) writeMinutes(w http.ResponseWriter, r *http.Request, id int64) {
 	if !service.TrafficSettingsOf(r.Context(), s.Store).Detailed {
 		writeJSON(w, http.StatusOK, []store.MinuteTraffic{})
 		return
@@ -129,7 +149,18 @@ func (s *server) userTrafficMinutes(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "bad_day", "day must be YYYY-MM-DD and not in the future")
 			return
 		}
-		end = first.AddDate(0, 0, 1)
+		// Avoid plotting future minutes and minutes lost to rolling retention as zeros.
+		cutoff := minuteCutoff(now)
+		if midnight := first.AddDate(0, 0, 1); midnight.Before(end) {
+			end = midnight
+		}
+		if first.Before(cutoff) {
+			first = cutoff
+		}
+		if !first.Before(end) {
+			writeJSON(w, http.StatusOK, []store.MinuteTraffic{})
+			return
+		}
 	}
 	rows, err := s.Store.TrafficByMinute(r.Context(), id, first.Unix(), end.Unix())
 	if err != nil {
@@ -139,15 +170,25 @@ func (s *server) userTrafficMinutes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, fillMinutes(rows, first, end))
 }
 
-func fillMinutes(rows []store.MinuteTraffic, first, end time.Time) []store.MinuteTraffic {
-	out := make([]store.MinuteTraffic, end.Sub(first)/time.Minute)
+// Keep absolute timestamps for ordering. The server offset in minutes can
+// change within one day, including during an hour repeated at the DST boundary.
+type chartMinute struct {
+	store.MinuteTraffic
+	Offset int `json:"offset"`
+}
+
+func fillMinutes(rows []store.MinuteTraffic, first, end time.Time) []chartMinute {
+	out := make([]chartMinute, end.Sub(first)/time.Minute)
 	for i := range out {
-		out[i].Minute = first.Unix() + int64(i)*60
+		at := first.Add(time.Duration(i) * time.Minute)
+		_, seconds := at.Zone()
+		out[i].Minute = at.Unix()
+		out[i].Offset = seconds / 60
 	}
 	for _, row := range rows {
 		offset := row.Minute - first.Unix()
 		if offset >= 0 && offset%60 == 0 && offset/60 < int64(len(out)) {
-			out[offset/60] = row
+			out[offset/60].MinuteTraffic = row
 		}
 	}
 	return out
@@ -171,18 +212,24 @@ func (s *server) writeDaily(w http.ResponseWriter, r *http.Request, userID int64
 		s.handleError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, fillDays(rows, first, days))
+	writeJSON(w, http.StatusOK, fillDays(rows, first, days, now))
 }
 
-func fillDays(rows []store.DayTraffic, first time.Time, days int) []store.DayTraffic {
+type chartDay struct {
+	store.DayTraffic
+	InMinuteWindow bool `json:"inMinuteWindow"`
+}
+
+func fillDays(rows []store.DayTraffic, first time.Time, days int, now time.Time) []chartDay {
 	by := make(map[string]int64, len(rows))
 	for _, d := range rows {
 		by[d.Day] = d.Bytes
 	}
-	out := make([]store.DayTraffic, days)
+	oldest := minuteCutoff(now).Format(time.DateOnly)
+	out := make([]chartDay, days)
 	for i := range out {
 		day := first.AddDate(0, 0, i).Format(time.DateOnly)
-		out[i] = store.DayTraffic{Day: day, Bytes: by[day]}
+		out[i] = chartDay{DayTraffic: store.DayTraffic{Day: day, Bytes: by[day]}, InMinuteWindow: day >= oldest}
 	}
 	return out
 }

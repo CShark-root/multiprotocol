@@ -244,6 +244,7 @@ func serve(args []string) int {
 		run(coreUpdater.Run)
 	}
 	run(nodesSvc.RunWatch)
+	run(func(ctx context.Context) { nodesSvc.RunServerHistory(ctx, localAgent != nil) })
 	run(syncer.Run)
 	run(routingSvc.RunGeoUpdates)
 

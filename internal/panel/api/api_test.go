@@ -17,6 +17,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -86,13 +87,21 @@ func newClient(t *testing.T) *client {
 }
 
 // freePort returns a TCP port that is free right now.
-func freePort(t *testing.T) int {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+func freePort(t *testing.T, excluded ...int) int {
+	t.Helper()
+	// The API test stores inbounds without starting a listener, so Linux can
+	// hand out an already configured port again. Keep rejected ports bound.
+	for {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		port := l.Addr().(*net.TCPAddr).Port
+		if !slices.Contains(excluded, port) {
+			return port
+		}
 	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port
 }
 
 func TestInboundsAndSubscription(t *testing.T) {
@@ -115,7 +124,7 @@ func TestInboundsAndSubscription(t *testing.T) {
 
 	// Expert settings round-trip; invalid ones are rejected with the field.
 	ex := c.expect(201, "POST", "/api/inbounds", map[string]any{
-		"remark": "expert", "transport": "xhttp", "port": freePort(t), "target": "www.microsoft.com", "xhttpMode": "packet-up",
+		"remark": "expert", "transport": "xhttp", "port": freePort(t, port), "target": "www.microsoft.com", "xhttpMode": "packet-up",
 		"expert": map[string]any{
 			"reality": map[string]any{"xver": 1, "mldsa65": true, "shortIds": []string{"", "abcd"}},
 			"xhttp":   map[string]any{"paddingBytes": "100-1000", "uplinkHttpMethod": "get", "headers": map[string]string{"X-A": "1"}},
@@ -126,7 +135,7 @@ func TestInboundsAndSubscription(t *testing.T) {
 		t.Fatalf("expert round-trip: %v", e)
 	}
 	bad := c.expect(400, "POST", "/api/inbounds", map[string]any{
-		"remark": "bad", "transport": "xhttp", "port": freePort(t), "target": "www.microsoft.com",
+		"remark": "bad", "transport": "xhttp", "port": freePort(t, port, int(ex["port"].(float64))), "target": "www.microsoft.com",
 		"expert": map[string]any{"xhttp": map[string]any{"uplinkHttpMethod": "GET"}}, // GET needs packet-up
 	})
 	if bad["error"].(map[string]any)["field"] != "uplinkHttpMethod" {
@@ -156,6 +165,17 @@ func TestInboundsAndSubscription(t *testing.T) {
 	u := c.expect(201, "POST", "/api/users", map[string]any{"name": "phone"})
 	links := c.expect(200, "GET", "/api/users/"+itoa(int(u["id"].(float64)))+"/links", nil)
 	list := links["links"].([]any)
+	preview := links["preview"].([]any)
+	if len(preview) != 2 || links["status"] != "active" {
+		t.Fatalf("unexpected subscription preview: %v", preview)
+	}
+	for i, item := range preview {
+		row := item.(map[string]any)
+		if row["links"] != true || row["mihomo"] != true || row["singbox"] != (i == 1) ||
+			row["inboundId"] != list[i].(map[string]any)["inboundId"] || row["url"] != nil {
+			t.Fatalf("unexpected preview for XHTTP/Hy2: %v", row)
+		}
+	}
 	if len(list) != 2 || !strings.HasPrefix(list[0].(map[string]any)["url"].(string), "vless://") ||
 		!strings.HasPrefix(list[1].(map[string]any)["url"].(string), "hysteria2://") {
 		t.Fatalf("unexpected links: %v", links)
@@ -203,6 +223,10 @@ func TestInboundsAndSubscription(t *testing.T) {
 			input["expireAt"] = state.expires
 		}
 		c.expect(200, "PUT", userPath, input)
+		p := c.expect(200, "GET", userPath+"/links", nil)
+		if available := len(p["preview"].([]any)) > 0; available != (state.code == 200) {
+			t.Fatalf("preview availability does not match subscription status %d", state.code)
+		}
 		for _, format := range []string{"links", "singbox", "clash"} {
 			resp, err := http.Get(c.server + "/" + subPath + "/" + token + "?format=" + format)
 			if err != nil {
@@ -741,7 +765,21 @@ func TestRoutingHistory(t *testing.T) {
 	if code != 200 || len(hist) != 2 || hist[0]["changed"].([]any)[0] != "protection" {
 		t.Fatalf("history: %d %s", code, b)
 	}
-	got := c.expect(200, "POST", "/api/routing/history/0/restore", nil)
+	id, ok := hist[0]["id"].(string)
+	if !ok || id == "" {
+		t.Fatal("history entry has no id")
+	}
+	c.expect(409, "POST", "/api/routing/history/0/restore", nil)
+	// Another tab saves a change after the admin opened the confirmation.
+	other := body(false)
+	other["presets"].(map[string]any)["blockSmtp"] = true
+	c.expect(200, "PUT", "/api/routing", other)
+	c.expect(409, "POST", "/api/routing/history/0/restore?id="+id, nil)
+	unchanged := c.expect(200, "GET", "/api/routing", nil)
+	if unchanged["presets"].(map[string]any)["blockSmtp"] != true {
+		t.Fatal("stale confirmation modified routing")
+	}
+	got := c.expect(200, "POST", "/api/routing/history/1/restore?id="+id, nil)
 	if got["presets"].(map[string]any)["blockAds"] != true {
 		t.Fatalf("rollback: %v", got["presets"])
 	}

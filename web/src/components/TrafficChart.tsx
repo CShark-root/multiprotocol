@@ -35,13 +35,19 @@ function barPath(x: number, y: number, w: number, h: number): string {
   return `M${x},${y + h}V${y + r}Q${x},${y} ${x + r},${y}H${x + w - r}Q${x + w},${y} ${x + w},${y + r}V${y + h}Z`
 }
 
-export function TrafficChart({ data, height = 180, onSelect }: { data: DayTraffic[]; height?: number; onSelect?: (day: string) => void }) {
+export function TrafficChart({ data, height = 180, onSelect, canSelect }: {
+  data: DayTraffic[]
+  height?: number
+  onSelect?: (day: string) => void
+  canSelect?: (day: string) => boolean
+}) {
   const { t, i18n } = useTranslation()
   const lng = i18n.language
   const wrap = useRef<HTMLDivElement>(null)
   const [width, setWidth] = useState(0)
   const [active, setActive] = useState<number | null>(null)
   const [table, setTable] = useState(false)
+  const selectable = (day: string) => !!onSelect && (!canSelect || canSelect(day))
 
   useLayoutEffect(() => {
     const el = wrap.current
@@ -75,9 +81,9 @@ export function TrafficChart({ data, height = 180, onSelect }: { data: DayTraffi
       const cur = active ?? data.length
       setActive(Math.max(0, Math.min(data.length - 1, cur + (e.key === 'ArrowLeft' ? -1 : 1))))
     } else if (e.key === 'Escape') setActive(null)
-    else if (onSelect && active !== null && (e.key === 'Enter' || e.key === ' ')) {
+    else if (active !== null && data[active] && selectable(data[active].day) && (e.key === 'Enter' || e.key === ' ')) {
       e.preventDefault()
-      onSelect(data[active].day)
+      onSelect?.(data[active].day)
     }
   }
 
@@ -110,8 +116,8 @@ export function TrafficChart({ data, height = 180, onSelect }: { data: DayTraffi
               {[...data].reverse().map((d) => (
                 <tr key={d.day} className="border-t">
                   <td className="px-3 py-1.5">
-                    {onSelect ? (
-                      <button type="button" className="underline-offset-4 hover:underline" onClick={() => onSelect(d.day)}>{dayLabel(d.day, true)}</button>
+                    {selectable(d.day) ? (
+                      <button type="button" className="text-primary underline underline-offset-4" onClick={() => onSelect?.(d.day)}>{dayLabel(d.day, true)}</button>
                     ) : dayLabel(d.day, true)}
                   </td>
                   <td className="px-3 py-1.5 text-right tabular-nums">{formatBytes(d.bytes, lng)}</td>
@@ -132,7 +138,7 @@ export function TrafficChart({ data, height = 180, onSelect }: { data: DayTraffi
               className="block rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring"
               onKeyDown={onKey}
               onBlur={() => setActive(null)}
-              onPointerLeave={() => setActive(null)}
+              onPointerLeave={e => { if (e.pointerType === 'mouse') setActive(null) }}
             >
               {ticks.map((v) => (
                 <g key={v}>
@@ -161,7 +167,7 @@ export function TrafficChart({ data, height = 180, onSelect }: { data: DayTraffi
                       </text>
                     )}
                     {/* The hit target is the whole column, not just the painted bar. */}
-                    <rect x={AXIS_W + band * i} y={TOP} width={band} height={plotH} fill="transparent" className={onSelect ? 'cursor-pointer' : undefined} onPointerEnter={() => setActive(i)} onClick={() => onSelect?.(d.day)} />
+                    <rect x={AXIS_W + band * i} y={TOP} width={band} height={plotH} fill="transparent" className={selectable(d.day) ? 'cursor-pointer' : undefined} onPointerEnter={() => setActive(i)} onClick={selectable(d.day) ? () => onSelect?.(d.day) : undefined} />
                   </g>
                 )
               })}
@@ -174,6 +180,7 @@ export function TrafficChart({ data, height = 180, onSelect }: { data: DayTraffi
             >
               <div className="text-sm font-semibold tabular-nums">{formatBytes(shown.bytes, lng)}</div>
               <div className="text-muted-foreground">{dayLabel(shown.day, true)}</div>
+              {onSelect && !selectable(shown.day) && <div>{t('chart.dailyOnly')}</div>}
             </div>
           )}
         </div>
