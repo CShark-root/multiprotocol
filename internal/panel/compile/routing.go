@@ -17,11 +17,13 @@ import (
 // expanded rules, DNS, the WARP device (nil when WARP is off or not
 // registered) and, for sing-box, the geo categories the rules use.
 type Routing struct {
-	Rules  []routing.Final
-	Final  string
-	DNS    routing.DNSSettings
-	Warp   *routing.WarpAccount
-	Bridge routing.Bridge
+	Groups    []routing.Group
+	Alternate *routing.WarpAccount
+	Rules     []routing.Final
+	Final     string
+	DNS       routing.DNSSettings
+	Warp      *routing.WarpAccount
+	Bridge    routing.Bridge
 	// GeoDir holds geoip.dat and geosite.dat for Hysteria's ACL.
 	GeoDir string
 	Sites  map[string]geo.Site
@@ -43,6 +45,9 @@ type Custom struct {
 
 // outTag maps a rule outbound to the core tag ("out:x" -> "out_x").
 func outTag(o string) string {
+	if id, ok := strings.CutPrefix(o, routing.GroupPrefix); ok {
+		return "group_" + id
+	}
 	if id, ok := strings.CutPrefix(o, routing.OutPrefix); ok {
 		return routing.OutTag(id)
 	}
@@ -70,7 +75,15 @@ func NewRouting(s routing.Settings, geoDir string, has func(string) bool, sites 
 	rt := Routing{Rules: rules, Final: final, DNS: dnsAvailable(s.DNS, has), GeoDir: geoDir, Sites: sites, IPs: ips}
 	if s.WarpUsable() {
 		rt.Warp = s.WARP.Account
+		rt.Alternate = s.WARP.Alternate
 		rt.Bridge = s.Bridge
+	}
+	for _, g := range s.Groups {
+		if !slices.ContainsFunc(rules, func(r routing.Final) bool { return r.Outbound == routing.GroupPrefix+g.ID }) {
+			continue
+		}
+		rt.Groups = append(rt.Groups, g)
+		rt.Custom = append(rt.Custom, Custom{Tag: outTag(routing.GroupPrefix + g.ID), Bridge: s.GroupBridges[g.ID]})
 	}
 	for _, o := range s.Outbounds {
 		if o.Server != "" {
@@ -150,7 +163,7 @@ func dnsAvailable(d routing.DNSSettings, has func(string) bool) routing.DNSSetti
 // шло в WARP, идёт напрямую. Мост WARP там тоже не нужен.
 func (rt Routing) ForNode() Routing {
 	out := rt
-	out.Warp, out.Bridge = nil, routing.Bridge{}
+	out.Warp, out.Bridge, out.Alternate = nil, routing.Bridge{}, nil
 	if out.Final == routing.WARP {
 		out.Final = routing.Direct
 	}
@@ -228,7 +241,7 @@ func (rt Routing) bridgeTarget(name string, warp bool) string {
 	if name == routing.WARP && !warp {
 		return routing.Block
 	}
-	if strings.HasPrefix(name, routing.OutPrefix) {
+	if strings.HasPrefix(name, routing.OutPrefix) || strings.HasPrefix(name, routing.GroupPrefix) {
 		if c := rt.custom(outTag(name)); c != nil && c.Bridge.Port > 0 {
 			return c.Tag
 		}

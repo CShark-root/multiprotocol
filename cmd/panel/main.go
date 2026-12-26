@@ -281,7 +281,7 @@ func serve(args []string) int {
 	run(billingSvc.Run)
 	usersSvc := service.NewUsers(st, changed)
 	bot := service.NewBot(service.BotDeps{
-		Notifier: notifier, Users: usersSvc, Store: st, Agent: localAgent, Nodes: nodesSvc, Routing: routingSvc, Billing: billingSvc,
+		Inbounds: inboundsSvc, Notifier: notifier, Users: usersSvc, Store: st, Agent: localAgent, Nodes: nodesSvc, Routing: routingSvc, Billing: billingSvc,
 		Amnezia: amneziaRO, Reboot: rebootFunc(*dev), DataDir: *dataDir, SubBase: subBase, Log: log,
 	})
 	run(bot.Run)

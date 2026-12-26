@@ -31,15 +31,14 @@ import {
 import { cn, formatBytes } from '@/lib/utils'
 import { RoutePreview } from '@/components/RoutePreview'
 import { DnsDiagnostics } from '@/components/DnsDiagnostics'
+import { ExitGroups, useExitLabel } from '@/components/ExitGroups'
 import { Badge, Button, Dialog, Field, Input, PageHeader, Select, Switch, Tabs, useSavedTab, Section } from '@/components/ui'
 
 const outbounds: Outbound[] = ['direct', 'block', 'warp', 'ipv4']
-// Labels for outbounds, including the admin's own exits ("out:<id>").
-function useOutLabel(custom: { id: string; name: string }[]) {
-  const { t } = useTranslation()
-  return (o: string) => (o.startsWith('out:') ? (custom.find((c) => `out:${c.id}` === o)?.name ?? o) : t(`routing.outbound.${o}`))
-}
-const customChoices = (custom: { id: string }[]) => custom.filter((c) => c.id).map((c) => `out:${c.id}` as Outbound)
+const customChoices = (s: RoutingSettings): Outbound[] => [
+  ...s.outbounds.filter(o => o.id).map(o => `out:${o.id}` as const),
+  ...(s.groups ?? []).map(g => `group:${g.id}` as const),
+]
 
 const outboundTone: Record<string, 'muted' | 'danger' | 'accent' | 'warning'> = {
   direct: 'muted',
@@ -141,6 +140,7 @@ export function RoutingPage() {
             <>
               <WarpCard s={s} edit={edit} onServer={accept} modeChanged={s.warp.mode !== base?.warp.mode} />
               <OutboundsCard s={s} edit={edit} />
+              <ExitGroups s={s} edit={edit} />
             </>
           )}
           {tab === 'dns' && <DnsCard s={s} edit={edit} raw={hostsText} setRaw={setHostsText} />}
@@ -318,8 +318,8 @@ function WarpCard({ s, edit, onServer, modeChanged }: CardProps & { onServer: (d
           </div>
 
           <div className="rounded-xl bg-muted/60 p-3.5 text-xs text-muted-foreground">
-            {t('routing.warpAddress')}: <span className="font-mono">{w.address4}</span>
-            {w.address6 && <span className="font-mono"> · {w.address6}</span>}
+            {t('routing.warpAddress')}: <span className="font-mono break-all">{w.address4}</span>
+            {w.address6 && <span className="font-mono break-all"> · {w.address6}</span>}
           </div>
 
           {modeChanged && <p className="text-sm text-muted-foreground">{t('routing.resolveDraft')}</p>}
@@ -412,7 +412,7 @@ function SupportMarks({ support }: { support?: RoutingRule['support'] }) {
 
 function RulesCard({ s, edit, users }: CardProps & { users: User[] }) {
   const { t } = useTranslation()
-  const outLabel = useOutLabel(s.outbounds)
+  const outLabel = useExitLabel(s)
   const [editing, setEditing] = useState<{ index: number; rule: RoutingRule } | null>(null)
   const move = (i: number, by: number) =>
     edit((d) => {
@@ -438,17 +438,17 @@ function RulesCard({ s, edit, users }: CardProps & { users: User[] }) {
       ) : (
         <ul className="divide-y rounded-xl border">
           {s.rules.map((r, i) => (
-            <li key={r.id || i} className="flex items-center gap-3 p-3">
+            <li key={r.id || i} className="flex flex-wrap items-center gap-3 p-3">
               <Switch checked={r.enabled} label={r.enabled ? t('routing.ruleOn') : t('routing.ruleOff')} onChange={(v) => edit((d) => (d.rules[i].enabled = v))} />
-              <div className={'min-w-0 flex-1 ' + (r.enabled ? '' : 'opacity-60')}>
-                <div className="flex flex-wrap items-center gap-2">
+              <div className={'min-w-0 flex-1 basis-36 ' + (r.enabled ? '' : 'opacity-60')}>
+                <div className="flex flex-wrap items-center gap-2 wrap-anywhere">
                   <span className="text-sm font-medium">{r.name || t('routing.untitled')}</span>
                   <Badge tone={outboundTone[r.outbound] ?? 'accent'}>{outLabel(r.outbound)}</Badge>
                 </div>
                 <div className="mt-0.5 truncate text-xs text-muted-foreground">{ruleSummary(r, users, t)}</div>
                 <SupportMarks support={r.support} />
               </div>
-              <div className="flex shrink-0 items-center">
+              <div className="ml-auto flex shrink-0 items-center">
                 <Button variant="ghost" size="icon" aria-label={t('routing.up')} disabled={i === 0} onClick={() => move(i, -1)}>
                   <ArrowUp className="h-4 w-4" />
                 </Button>
@@ -471,7 +471,7 @@ function RulesCard({ s, edit, users }: CardProps & { users: User[] }) {
         <RuleDialog
           rule={editing.rule}
           users={users}
-          custom={s.outbounds}
+          settings={s}
           warpOff={s.warp.mode === 'off' || !s.warp.registered}
           onClose={() => setEditing(null)}
           onSave={(r) => {
@@ -502,20 +502,20 @@ function ruleSummary(r: RoutingRule, users: User[], t: (k: string, o?: Record<st
 function RuleDialog({
   rule,
   users,
-  custom,
+  settings,
   warpOff,
   onClose,
   onSave,
 }: {
   rule: RoutingRule
   users: User[]
-  custom: { id: string; name: string }[]
+  settings: RoutingSettings
   warpOff: boolean
   onClose: () => void
   onSave: (r: RoutingRule) => void
 }) {
   const { t } = useTranslation()
-  const outLabel = useOutLabel(custom)
+  const outLabel = useExitLabel(settings)
   const [r, setR] = useState(rule)
   const [text, setText] = useState(rule.match.join('\n'))
   const [more, setMore] = useState(Boolean(rule.ports || rule.network || rule.protocols.length || rule.users.length))
@@ -571,7 +571,7 @@ function RuleDialog({
         <Field label={t('routing.ruleOutbound')}>
           {(id) => (
             <Select id={id} value={r.outbound} onChange={(e) => setR({ ...r, outbound: e.target.value as Outbound })}>
-              {[...outbounds, ...customChoices(custom)].map((o) => (
+              {[...outbounds, ...customChoices(settings)].map((o) => (
                 <option key={o} value={o}>
                   {outLabel(o)}
                   {o === 'warp' && warpOff ? ` (${t('routing.warpOffNote')})` : ''}
@@ -857,7 +857,7 @@ function flag(code: string) {
 
 function CountriesCard({ s, edit }: CardProps) {
   const { t, i18n } = useTranslation()
-  const outLabel = useOutLabel(s.outbounds)
+  const outLabel = useExitLabel(s)
   const countries = useQuery({ queryKey: ['geoCountries'], queryFn: api.routing.geoCountries, staleTime: 5 * 60_000 })
   const [adding, setAdding] = useState('')
   const names = useMemo(() => {
@@ -897,14 +897,14 @@ function CountriesCard({ s, edit }: CardProps) {
                 <div className="text-sm font-medium">{label(c.code)}</div>
                 <div className="text-xs text-muted-foreground">{hasSite(c.code) ? t('routing.countrySitesAndIps') : t('routing.countryIpsOnly')}</div>
               </div>
-              <div className="flex rounded-xl border p-0.5">
-                {[...choices, ...customChoices(s.outbounds)].map((o) => (
+              <div className="flex max-w-full flex-wrap rounded-xl border p-0.5">
+                {[...choices, ...customChoices(s)].map((o) => (
                   <button
                     key={o}
                     type="button"
                     aria-pressed={c.outbound === o}
                     onClick={() => edit((d) => (d.presets.countries[i].outbound = o))}
-                    className={'rounded-lg px-2.5 py-1 text-xs transition ' + (c.outbound === o ? 'bg-accent font-medium text-accent-foreground' : 'text-muted-foreground hover:text-foreground')}
+                    className={'wrap-anywhere rounded-lg px-2.5 py-1 text-xs transition ' + (c.outbound === o ? 'bg-accent font-medium text-accent-foreground' : 'text-muted-foreground hover:text-foreground')}
                   >
                     {outLabel(o)}
                   </button>
@@ -967,7 +967,8 @@ function OutboundsCard({ s, edit }: CardProps) {
     }
   }
   const used = (id: string) =>
-    s.rules.some((r) => r.outbound === `out:${id}`) || s.presets.countries.some((c) => c.outbound === `out:${id}`)
+    s.rules.some((r) => r.outbound === `out:${id}`) || s.presets.countries.some((c) => c.outbound === `out:${id}`) ||
+    !!s.groups?.some(group => group.members.includes(`out:${id}`))
 
   return (
     <Section

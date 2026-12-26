@@ -127,6 +127,21 @@ func (r *Routing) saveLocked(ctx context.Context, adminID int64, in routing.Sett
 	if err != nil {
 		return cur, err
 	}
+	next.GroupBridges = nil
+	if len(next.Groups) > 0 {
+		next.GroupBridges = map[string]routing.Bridge{}
+	}
+	for _, g := range next.Groups {
+		b := cur.GroupBridges[g.ID]
+		if b.Port == 0 {
+			port, e := freeLoopbackPort()
+			if e != nil {
+				return cur, e
+			}
+			b = routing.Bridge{Port: port, User: "group", Password: randomToken(16)}
+		}
+		next.GroupBridges[g.ID] = b
+	}
 	if err := r.validateExits(ctx, next); err != nil {
 		return cur, err
 	}
@@ -621,6 +636,7 @@ func sections(a, b routing.Settings) []string {
 		{"warp", []any{a.WARP.Mode, a.Presets.WarpServices}, []any{b.WARP.Mode, b.Presets.WarpServices}},
 		{"rules", a.Rules, b.Rules},
 		{"outbounds", a.Outbounds, b.Outbounds},
+		{"groups", a.Groups, b.Groups},
 		{"dns", a.DNS, b.DNS},
 		{"geo", a.Geo, b.Geo},
 		{"client", a.Client, b.Client},
@@ -798,6 +814,11 @@ func revokeDevice(ctx context.Context, acc *routing.WarpAccount) {
 	_ = warp.Delete(c, acc)
 }
 func routingPort(s routing.Settings, node int64, port int) bool {
+	for _, b := range s.GroupBridges {
+		if b.Port == port {
+			return true
+		}
+	}
 	server := strconv.FormatInt(node, 10)
 	if node == 0 {
 		server = routing.MainServer
@@ -814,7 +835,7 @@ func routingPort(s routing.Settings, node int64, port int) bool {
 }
 
 func (r *Routing) validateExits(ctx context.Context, s routing.Settings) error {
-	if len(s.Outbounds) == 0 {
+	if len(s.Outbounds) == 0 && len(s.Groups) == 0 {
 		return nil
 	}
 	nodes, err := r.store.ListNodes(ctx)
@@ -826,6 +847,13 @@ func (r *Routing) validateExits(ctx context.Context, s routing.Settings) error {
 		servers[strconv.FormatInt(n.ID, 10)] = true
 	}
 	bridges := map[int]bool{s.Bridge.Port: true}
+	for _, g := range s.Groups {
+		p := s.GroupBridges[g.ID].Port
+		if p == 0 || bridges[p] {
+			return validate.Fail("groups", "invalid bridge port")
+		}
+		bridges[p] = true
+	}
 	for _, o := range s.Outbounds {
 		if bridges[o.Bridge.Port] {
 			return validate.Fail("outbounds", "duplicate bridge port")

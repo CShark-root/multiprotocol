@@ -19,6 +19,7 @@ import (
 
 // warpDTO shows the device without its keys.
 type warpDTO struct {
+	Alternate    string     `json:"alternate,omitempty"`
 	Transport    string     `json:"transport"`
 	Mode         string     `json:"mode"`
 	Registered   bool       `json:"registered"`
@@ -42,6 +43,7 @@ type outDTO struct {
 }
 
 type routingDTO struct {
+	Groups    []routing.Group     `json:"groups"`
 	Presets   routing.Presets     `json:"presets"`
 	Rules     []ruleDTO           `json:"rules"`
 	WARP      warpDTO             `json:"warp"`
@@ -58,6 +60,7 @@ type routingDTO struct {
 
 // routingInput is what the UI may change.
 type routingInput struct {
+	Groups  []routing.Group `json:"groups"`
 	Presets routing.Presets `json:"presets"`
 	Rules   []routing.Rule  `json:"rules"`
 	WARP    struct {
@@ -77,7 +80,7 @@ type routingInput struct {
 }
 
 func (s *server) toRoutingDTO(r *http.Request, st routing.Settings) routingDTO {
-	d := routingDTO{Presets: st.Presets, DNS: st.DNS, Geo: st.Geo, Rules: make([]ruleDTO, len(st.Rules))}
+	d := routingDTO{Groups: st.Groups, Presets: st.Presets, DNS: st.DNS, Geo: st.Geo, Rules: make([]ruleDTO, len(st.Rules))}
 	for i, rule := range st.Rules {
 		d.Rules[i] = ruleDTO{Rule: rule, Support: rule.Support()}
 	}
@@ -89,6 +92,12 @@ func (s *server) toRoutingDTO(r *http.Request, st routing.Settings) routingDTO {
 		d.WARP.Transport = "wireguard"
 		if a.Masque != "" {
 			d.WARP.Transport = "masque"
+		}
+	}
+	if a := st.WARP.Alternate; a != nil {
+		d.WARP.Alternate = "wireguard"
+		if a.Masque != "" {
+			d.WARP.Alternate = "masque"
 		}
 	}
 	for _, sv := range routing.Services {
@@ -125,7 +134,7 @@ func (s *server) saveRouting(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &in) {
 		return
 	}
-	st := routing.Settings{Presets: in.Presets, Rules: in.Rules, DNS: in.DNS, Geo: in.Geo}
+	st := routing.Settings{Groups: in.Groups, Presets: in.Presets, Rules: in.Rules, DNS: in.DNS, Geo: in.Geo}
 	st.WARP.Mode = in.WARP.Mode
 	st.Client = in.Client
 	for _, o := range in.Outbounds {

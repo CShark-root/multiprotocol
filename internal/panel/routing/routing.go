@@ -206,13 +206,26 @@ type Bridge struct {
 	Password string `json:"password"`
 }
 
+type Group struct {
+	ID       string   `json:"id"`
+	Name     string   `json:"name"`
+	Members  []string `json:"members"`
+	Strategy string   `json:"strategy"`
+	Fallback string   `json:"fallback"`
+}
+
+const GroupPrefix = "group:"
+const Alternate = "warpAlt"
+
 type Settings struct {
-	Presets Presets      `json:"presets"`
-	Rules   []Rule       `json:"rules"`
-	WARP    WarpSettings `json:"warp"`
-	DNS     DNSSettings  `json:"dns"`
-	Geo     GeoSettings  `json:"geo"`
-	Bridge  Bridge       `json:"bridge"`
+	Groups       []Group           `json:"groups,omitempty"`
+	GroupBridges map[string]Bridge `json:"groupBridges,omitempty"`
+	Presets      Presets           `json:"presets"`
+	Rules        []Rule            `json:"rules"`
+	WARP         WarpSettings      `json:"warp"`
+	DNS          DNSSettings       `json:"dns"`
+	Geo          GeoSettings       `json:"geo"`
+	Bridge       Bridge            `json:"bridge"`
 	// Outbounds are the admin's own exits (another server, a proxy).
 	Outbounds []CustomOutbound `json:"outbounds"`
 	// Client is the routing put into sing-box subscriptions (what the
@@ -269,7 +282,7 @@ func (s Settings) hasOutbound(o string) bool {
 }
 
 func (s Settings) validOutbound(o string) bool {
-	return slices.Contains(outbounds, o) || s.hasOutbound(o)
+	return slices.Contains(outbounds, o) || s.hasOutbound(o) || slices.ContainsFunc(s.Groups, func(g Group) bool { return o == GroupPrefix+g.ID })
 }
 
 // Defaults are what a fresh panel starts with: the protective presets on,
@@ -359,6 +372,9 @@ func Normalize(s Settings, userExists func(int64) bool) (Settings, error) {
 	}
 	if len(s.Rules) > 200 {
 		return s, validate.Fail("rules", "too many rules")
+	}
+	if err := normalizeGroups(&s); err != nil {
+		return Settings{}, err
 	}
 	if err := normalizeOutbounds(&s); err != nil {
 		return s, err
@@ -581,6 +597,9 @@ func (s Settings) Expand(email func(int64) string, has func(entry string) bool) 
 	defer func() { rules = available(rules, has) }()
 	warp := s.WarpUsable()
 	out := func(o string) string {
+		if strings.HasPrefix(o, GroupPrefix) && !s.validOutbound(o) {
+			return Block
+		}
 		if strings.HasPrefix(o, OutPrefix) && !s.hasOutbound(o) {
 			return Block
 		}
@@ -772,6 +791,43 @@ func (d DNSSettings) DNSGeoNames() []string {
 		}
 	}
 	return out
+}
+
+var groupIDRe = regexp.MustCompile("^[a-zA-Z0-9]{1,24}$")
+
+func normalizeGroups(s *Settings) error {
+	if len(s.Groups) > 8 {
+		return validate.Fail("groups", "at most 8 groups")
+	}
+	seen := map[string]bool{}
+	for i := range s.Groups {
+		g := &s.Groups[i]
+		g.Name = strings.TrimSpace(g.Name)
+		if !groupIDRe.MatchString(g.ID) || seen[g.ID] || g.Name == "" || len([]rune(g.Name)) > 64 {
+			return validate.Fail("groups", "invalid group id or name")
+		}
+		seen[g.ID] = true
+		if len(g.Members) < 2 || len(g.Members) > 8 {
+			return validate.Fail("groups.members", "choose 2-8 exits")
+		}
+		for j, m := range g.Members {
+			if slices.Contains(g.Members[:j], m) || !(m == WARP || m == Alternate || m == Direct || m == IPv4 || s.hasOutbound(m)) {
+				return validate.Fail("groups.members", "duplicate or unknown exit")
+			}
+		}
+		switch g.Strategy {
+		case "priority", "leastPing", "leastLoad", "roundRobin":
+		default:
+			return validate.Fail("groups.strategy", "unknown strategy")
+		}
+		if g.Fallback == "" {
+			g.Fallback = Block
+		}
+		if g.Fallback != Block && g.Fallback != Direct {
+			return validate.Fail("groups.fallback", "unknown fallback")
+		}
+	}
+	return nil
 }
 
 var outIDRe = regexp.MustCompile(`^[a-z0-9]{1,12}$`)

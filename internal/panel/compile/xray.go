@@ -9,6 +9,7 @@ import (
 	"net"
 	"slices"
 	"strconv"
+	"strings"
 
 	"panel/internal/panel/routing"
 	"panel/internal/panel/store"
@@ -178,6 +179,9 @@ func Xray(inbounds []store.Inbound, users []store.User, apiAddr string, rt Routi
 		"outbounds": xrayOutbounds(rt, users),
 		"routing":   map[string]any{"domainStrategy": domainStrategy, "rules": rules},
 	}
+	if len(rt.Groups) > 0 {
+		configureGroups(cfg, rt, limited)
+	}
 	if dns := xrayDNS(rt.DNS); dns != nil {
 		cfg["dns"] = dns
 	}
@@ -196,7 +200,10 @@ func xrayOutbounds(rt Routing, users []store.User) []any {
 		map[string]any{"tag": routing.Block, "protocol": "blackhole"},
 		map[string]any{"tag": routing.IPv4, "protocol": "freedom", "streamSettings": map[string]any{"sockopt": map[string]any{"domainStrategy": "UseIPv4"}}},
 	}
-	if w := rt.Warp; w != nil {
+	for i, w := range []*routing.WarpAccount{rt.Warp, rt.Alternate} {
+		if w == nil || i == 1 && !slices.ContainsFunc(rt.Groups, func(g routing.Group) bool { return slices.Contains(g.Members, routing.Alternate) }) {
+			continue
+		}
 		addrs := []string{}
 		for _, a := range []string{w.Address4, w.Address6} {
 			if a != "" {
@@ -228,8 +235,14 @@ func xrayOutbounds(rt Routing, users []store.User) []any {
 				},
 			})
 		}
+		if i == 1 {
+			outs[len(outs)-1].(map[string]any)["tag"] = "altwarp"
+		}
 	}
 	for _, c := range rt.Custom {
+		if strings.HasPrefix(c.Tag, "group_") {
+			continue
+		}
 		o := map[string]any{"tag": c.Tag, "protocol": c.Out.Protocol, "settings": c.Out.Settings}
 		if c.Out.Stream != nil {
 			o["streamSettings"] = c.Out.Stream

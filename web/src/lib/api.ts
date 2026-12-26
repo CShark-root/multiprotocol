@@ -99,7 +99,14 @@ export type DayTraffic = { day: string; bytes: number; inMinuteWindow?: boolean 
 export type MinuteTraffic = { minute: number; up: number; down: number; offset?: number }
 export type TrafficSettings = { detailed: boolean }
 
-export type Outbound = 'direct' | 'block' | 'warp' | 'ipv4' | `out:${string}`
+export type Outbound = 'direct' | 'block' | 'warp' | 'ipv4' | `out:${string}` | `group:${string}`
+export type ExitGroup = {
+  id: string
+  name: string
+  members: string[]
+  strategy: 'priority' | 'leastPing' | 'leastLoad' | 'roundRobin'
+  fallback: 'block' | 'direct'
+}
 export type CustomOut = { id: string; name: string; summary: string; link?: string; server?: string } // server: "main" или id узла
 export type CoreSupport = 'full' | 'partial' | 'none'
 export type RoutingRule = {
@@ -127,7 +134,7 @@ export type WarpMode = 'off' | 'rules' | 'all'
 export type RoutingSettings = {
   presets: RoutingPresets
   rules: RoutingRule[]
-  warp: { mode: WarpMode; transport: 'wireguard' | 'masque'; registered: boolean; warpPlus: boolean; address4?: string; address6?: string; endpoint?: string; registeredAt?: string }
+  warp: { mode: WarpMode; transport: 'wireguard' | 'masque'; alternate?: 'wireguard' | 'masque'; registered: boolean; warpPlus: boolean; address4?: string; address6?: string; endpoint?: string; registeredAt?: string }
   dns: {
     upstream: string
     custom: string
@@ -144,6 +151,7 @@ export type RoutingSettings = {
   geo: { source: 'loyalsoldier' | 'runetfreedom' | 'custom'; geoipUrl: string; geositeUrl: string; autoUpdate: boolean }
   services: string[]
   outbounds: CustomOut[]
+  groups?: ExitGroup[]
   client: 'all' | 'ru-direct' | 'blocked-only'
   geoState: { lastCheck: string; lastUpdate: string; lastError: string; lastSource: string; files: { name: string; size: number; modified: string }[] }
 }
@@ -550,6 +558,7 @@ export const api = {
         draft: draft && {
           presets: draft.presets, rules: draft.rules.map(({ support: _support, ...rule }) => rule),
           dns: draft.dns, warpMode: draft.warp.mode, exits: draft.outbounds.map(o => o.id).filter(Boolean),
+          groups: draft.groups,
         },
       }),
     save: (s: RoutingSettings) =>
@@ -560,6 +569,7 @@ export const api = {
         dns: s.dns,
         geo: s.geo,
         client: s.client,
+        groups: s.groups,
         outbounds: s.outbounds.map(({ id, name, link, server }) => ({ id, name, link: link ?? '', server })),
       }),
     registerWarp: (transport: 'wireguard' | 'masque') => request<RoutingSettings>('POST', 'routing/warp', { transport }),

@@ -11,7 +11,6 @@ import (
 
 	"panel/internal/agent"
 	"panel/internal/amnezia"
-	"panel/internal/nodeproto"
 	"panel/internal/panel/store"
 	"panel/internal/panel/telegram"
 )
@@ -19,6 +18,7 @@ import (
 // BotDeps — то, чем управляет бот. Agent, Nodes, Routing, Billing, Amnezia и
 // Reboot могут быть nil: тогда соответствующих экранов нет.
 type BotDeps struct {
+	Inbounds *Inbounds
 	Notifier *Notifier
 	Users    *Users
 	Store    *store.Store
@@ -37,6 +37,7 @@ type BotDeps struct {
 // Amnezia, обслуживание. Говорит только с чатом из настроек Telegram и только
 // пока включено «Управление через бота».
 type Bot struct {
+	pending *botChange
 	d       BotDeps
 	menu    int64   // id живого сообщения с меню, его правим на месте
 	wiz     *wizard // мастер нового пользователя, nil — не идёт
@@ -45,8 +46,9 @@ type Bot struct {
 
 // wizard — новый пользователь в три шага: имя (текстом), лимит, срок.
 type wizard struct {
-	name  string
-	limit int64 // байты, 0 — без лимита
+	hidden []int64
+	name   string
+	limit  int64 // байты, 0 — без лимита
 }
 
 func NewBot(d BotDeps) *Bot { return &Bot{d: d} }
@@ -60,6 +62,9 @@ var botCommands = []telegram.Command{
 	{Command: "users", Description: "Пользователи"},
 	{Command: "new", Description: "Новый пользователь"},
 	{Command: "servers", Description: "Серверы"},
+	{Command: "connections", Description: "Подключения"},
+	{Command: "routes", Description: "Правила, WARP и выходы"},
+	{Command: "errors", Description: "Ошибки ядер и панели"},
 	{Command: "traffic", Description: "Трафик"},
 	{Command: "service", Description: "Обслуживание"},
 }
@@ -72,11 +77,13 @@ func (b *Bot) Run(ctx context.Context) {
 	for ctx.Err() == nil {
 		s := b.d.Notifier.Get(ctx)
 		if !s.Control || s.ChatID <= 0 || !b.d.Notifier.ready(s) {
+			b.pending = nil
 			b.menu, b.wiz = 0, nil
 			sleep(ctx, 20*time.Second)
 			continue
 		}
 		if s.Token != token || s.ChatID != chatID {
+			b.pending = nil
 			token, chatID, offset, b.menu, b.wiz = s.Token, s.ChatID, 0, 0, nil
 		}
 		bot := telegram.New(s.Token)
@@ -188,8 +195,12 @@ func (b *Bot) handle(ctx context.Context, bot *telegram.Bot, s TelegramSettings,
 			return
 		}
 		data, fromNotice := strings.CutPrefix(u.Callback.Data, notifyPrefix)
-		toast := b.act(ctx, bot, s, &data)
-		bot.Answer(ctx, u.Callback.ID, toast)
+		if strings.HasPrefix(data, "probe:") {
+			bot.Answer(ctx, u.Callback.ID, "Проверяю выход…")
+		} else {
+			toast := b.act(ctx, bot, s, &data)
+			bot.Answer(ctx, u.Callback.ID, toast)
+		}
 		text, kb := b.screen(ctx, data)
 		if fromNotice {
 			if id, err := bot.SendMenu(ctx, s.ChatID, text, kb); err == nil {
@@ -218,6 +229,12 @@ func (b *Bot) onText(ctx context.Context, text string) (string, telegram.Keyboar
 			return b.screen(ctx, "nw")
 		case "servers":
 			return b.screen(ctx, "sv")
+		case "connections":
+			return b.screen(ctx, "ib:0")
+		case "routes":
+			return b.screen(ctx, "rt:0")
+		case "errors":
+			return b.screen(ctx, "err:all")
 		case "traffic":
 			return b.screen(ctx, "tr:7")
 		case "service":
@@ -253,6 +270,33 @@ func (b *Bot) act(ctx context.Context, bot *telegram.Bot, s TelegramSettings, da
 	card := "c:" + strconv.FormatInt(id, 10)
 	users := b.d.Users
 	switch parts[0] {
+	case "cancel":
+		*data = "m"
+		if b.pending != nil {
+			*data = b.pending.back
+			b.pending = nil
+		}
+		return "Отменено"
+	case "picked":
+		*data = "nt"
+		return ""
+	case "confirm":
+		return b.applyChange(ctx, data)
+	case "hide":
+		if b.wiz == nil || b.wiz.name == "" || len(parts) != 3 || id <= 0 || b.d.Inbounds == nil {
+			*data = "m"
+			return "Начните заново через /new"
+		}
+		*data = fmt.Sprintf("pick:%d", arg(2))
+		if _, err := b.d.Inbounds.Get(ctx, id); err != nil {
+			return "Подключение не найдено"
+		}
+		if i := slices.Index(b.wiz.hidden, id); i >= 0 {
+			b.wiz.hidden = slices.Delete(b.wiz.hidden, i, i+1)
+		} else {
+			b.wiz.hidden = append(b.wiz.hidden, id)
+		}
+		return ""
 	case "x": // x:<id>:<дни>
 		*data = card
 		u, err := users.Get(ctx, id)
@@ -327,11 +371,11 @@ func (b *Bot) act(ctx context.Context, bot *telegram.Bot, s TelegramSettings, da
 		return ""
 	case "nt": // nt:<дни>, 0 — бессрочно: создаём
 		w := b.wiz
-		if w == nil || w.name == "" {
+		if w == nil || w.name == "" || len(parts) != 2 || !slices.Contains([]string{"0", "30", "90", "365"}, parts[1]) {
 			*data = "m"
 			return "Мастер устарел, начните заново: /new"
 		}
-		in := UserInput{Name: w.name, Enabled: true, TrafficLimit: w.limit, ResetPeriod: "none"}
+		in := UserInput{Name: w.name, Enabled: true, TrafficLimit: w.limit, ResetPeriod: "none", SubHidden: w.hidden}
 		if w.limit > 0 {
 			in.ResetPeriod = "month"
 		}
@@ -367,13 +411,7 @@ func (b *Bot) act(ctx context.Context, bot *telegram.Bot, s TelegramSettings, da
 		return "Ядра перезапущены"
 	case "nr!":
 		*data = "sv"
-		if b.d.Nodes == nil {
-			return ""
-		}
-		if err := b.d.Nodes.Command(ctx, id, nodeproto.CmdRestartCores); err != nil {
-			return "Не удалось поставить команду в очередь"
-		}
-		return "Команда отправлена"
+		return "Запрос устарел"
 	case "wc":
 		*data = "mt"
 		return b.checkWarp(ctx)

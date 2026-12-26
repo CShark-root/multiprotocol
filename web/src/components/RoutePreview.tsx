@@ -1,3 +1,4 @@
+import { GroupSummary, useExitLabel } from '@/components/ExitGroups'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useMutation, useQuery } from '@tanstack/react-query'
@@ -34,7 +35,9 @@ function PreviewForm({ saved, draft, users }: Props) {
     setQ(old => ({ ...old, ...value }))
   }
   const result = run.data
-  const unchanged = result?.draft && JSON.stringify(result.draft) === JSON.stringify(result.saved)
+  const unchanged = result?.draft && JSON.stringify(result.draft) === JSON.stringify(result.saved) &&
+    result.draft.steps.every(({ exit }) => !exit.startsWith('group:') ||
+      JSON.stringify(saved.groups?.find(g => 'group:' + g.id === exit)) === JSON.stringify(draft?.groups?.find(g => 'group:' + g.id === exit)))
   return (
     <form className="space-y-4" onSubmit={e => { e.preventDefault(); if (!run.isPending) run.mutate() }}>
       <Field label={t('routePreview.target')}>
@@ -103,6 +106,7 @@ const presets = {
 
 function Result({ title, data, settings }: { title: string; data: RouteResult; settings: RoutingSettings }) {
   const { t } = useTranslation()
+  const exitLabel = useExitLabel(settings)
   const name = (step: RouteResult['steps'][number]) => {
     if (!step.index) return t('routePreview.fallback')
     if (Object.hasOwn(presets, step.rule)) return t(`routing.presets.${presets[step.rule as keyof typeof presets]}`)
@@ -114,7 +118,8 @@ function Result({ title, data, settings }: { title: string; data: RouteResult; s
     {data.steps.length > 1 && <p className="text-xs text-muted-foreground">{t('routePreview.unknown')}</p>}
     {data.steps.map((step, i) => <div key={i}>
       <span>{step.index > 0 && '#' + step.index + ' '}{name(step)} → </span>
-      <strong>{step.exit.startsWith('out:') ? settings.outbounds.find(o => 'out:' + o.id === step.exit)?.name ?? step.exit : t(`routing.outbound.${step.exit as 'direct' | 'block' | 'ipv4' | 'warp'}`)}</strong>
+      <strong>{exitLabel(step.exit)}</strong>
+      {settings.groups?.filter(g => 'group:' + g.id === step.exit).map(group => <GroupSummary key={group.id} s={settings} group={group} remote={data.remoteWarp} />)}
       {step.reason && <p className="text-xs text-muted-foreground">{t(`routePreview.${step.reason === 'user' ? 'userCondition' : step.reason}`)}</p>}
     </div>)}
     {data.dnsMode && <p>{data.dnsMode === 'geo' ? t('routePreview.dnsGeo') :

@@ -17,6 +17,7 @@ func (s *server) previewRouting(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Query compile.RouteQuery `json:"query"`
 		Draft *struct {
+			Groups   []routing.Group     `json:"groups"`
 			Presets  routing.Presets     `json:"presets"`
 			Rules    []routing.Rule      `json:"rules"`
 			DNS      routing.DNSSettings `json:"dns"`
@@ -105,6 +106,11 @@ func (s *server) previewRouting(w http.ResponseWriter, r *http.Request) {
 	results := map[string]compile.Preview{}
 	if d := in.Draft; d != nil {
 		st := saved
+		st.Groups = d.Groups
+		st.GroupBridges = map[string]routing.Bridge{}
+		for _, g := range d.Groups {
+			st.GroupBridges[g.ID] = routing.Bridge{Port: 1}
+		}
 		st.Presets, st.Rules, st.DNS, st.WARP.Mode = d.Presets, d.Rules, d.DNS, d.WarpMode
 		// Geo.Source describes future downloads. Only the installed files matter.
 		st.Geo = routing.Defaults().Geo

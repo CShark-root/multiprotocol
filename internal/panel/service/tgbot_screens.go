@@ -12,6 +12,7 @@ import (
 
 	"panel/internal/agent"
 	"panel/internal/amnezia"
+	"panel/internal/nodeproto"
 	"panel/internal/panel/compile"
 	"panel/internal/panel/routing"
 	"panel/internal/panel/store"
@@ -39,6 +40,8 @@ func (b *Bot) screen(ctx context.Context, data string) (string, telegram.Keyboar
 	}
 	id, _ := strconv.ParseInt(arg(1), 10, 64)
 	switch parts[0] {
+	case "ib", "pick", "ibedit", "rt", "rules", "rule", "mode", "probe", "err", "plot", "group", "priority":
+		return b.opsScreen(ctx, parts[0], arg(1), arg(2))
 	case "u":
 		page, _ := strconv.Atoi(arg(2))
 		return b.usersScreen(ctx, arg(1), page)
@@ -77,16 +80,44 @@ func (b *Bot) screen(ctx context.Context, data string) (string, telegram.Keyboar
 		if b.wiz.limit > 0 {
 			limit = gib(b.wiz.limit) + " в месяц"
 		}
-		return "➕ <b>" + esc(b.wiz.name) + "</b> · " + limit + "\n\nНа какой срок?", telegram.Keyboard{
+		kb := telegram.Keyboard{}
+		if b.d.Inbounds != nil {
+			label := "Все подключения"
+			if len(b.wiz.hidden) > 0 {
+				label = fmt.Sprintf("Скрыто подключений — %d", len(b.wiz.hidden))
+			}
+			kb = append(kb, []telegram.Button{btn("Подписка · "+label, "pick:0")})
+		}
+		return "➕ <b>" + esc(b.wiz.name) + "</b> · " + limit + "\n\nНа какой срок?", append(kb, telegram.Keyboard{
 			{btn("30 дней", "nt:30"), btn("90 дней", "nt:90"), btn("Год", "nt:365")},
 			{btn("Бессрочно", "nt:0")},
 			{btn("Отмена", "nx")},
-		}
+		}...)
 	case "sv":
-		return b.serversScreen(ctx)
-	case "nr":
-		return "Перезапустить ядра на этом сервере? Подключения через него на пару секунд оборвутся.",
-			telegram.Keyboard{{btn("Да, перезапустить", "nr!:"+arg(1)), btn("Отмена", "sv")}}
+		page, _ := strconv.Atoi(arg(1))
+		return b.serversScreen(ctx, page)
+	case "nr", "nu":
+		node, err := b.d.Store.GetNode(ctx, id)
+		if err != nil || b.d.Nodes == nil {
+			return "Сервер не найден.", telegram.Keyboard{back("sv")}
+		}
+		command, title := nodeproto.CmdRestartCores, "Перезапустить ядра"
+		if parts[0] == "nu" {
+			command, title = nodeproto.CmdUpdateAgent, "Обновить агент"
+		}
+		return b.askChange(title+" на сервере <b>"+esc(node.Name)+"</b>? Соединение может прерваться.", "sv", func(ctx context.Context) string {
+			for _, current := range b.nodes(ctx) {
+				if current.ID != id || !current.Online || current.Host != node.Host || current.Name != node.Name {
+					continue
+				}
+				if b.d.Nodes.Command(ctx, id, command) != nil {
+					return "Не удалось поставить команду в очередь"
+				}
+				writeAudit(ctx, b.d.Store, time.Now(), 0, "node.command", "node", id, map[string]string{"command": command})
+				return "Команда отправлена"
+			}
+			return "Сервер изменился или недоступен"
+		})
 	case "tr":
 		d, _ := strconv.Atoi(arg(1))
 		return b.trafficScreen(ctx, d)
@@ -223,11 +254,21 @@ func (b *Bot) mainScreen(ctx context.Context) (string, telegram.Keyboard) {
 		{btn("👥 Пользователи", "u:a:0"), btn("➕ Новый", "nw0")},
 		{btn("🌍 Серверы", "sv"), btn("📊 Трафик", "tr:7")},
 	}
+	ops := []telegram.Button{}
+	if b.d.Inbounds != nil {
+		ops = append(ops, btn("Подключения", "ib:0"))
+	}
+	if b.d.Routing != nil {
+		ops = append(ops, btn("Маршруты", "rt:0"))
+	}
+	if len(ops) > 0 {
+		kb = append(kb, ops)
+	}
 	row := []telegram.Button{btn("🛠 Обслуживание", "mt")}
 	if b.d.Amnezia != nil {
 		row = append([]telegram.Button{btn("🛡 Amnezia", "am")}, row...)
 	}
-	kb = append(kb, row, []telegram.Button{btn("🔄 Обновить", "m")})
+	kb = append(kb, row, []telegram.Button{btn("Ошибки", "err:all"), btn("🔄 Обновить", "m")})
 	return sb.String(), kb
 }
 
@@ -398,7 +439,7 @@ func (b *Bot) userScreen(ctx context.Context, id int64) (string, telegram.Keyboa
 
 var resetName = map[string]string{"day": "каждый день", "week": "каждую неделю", "month": "каждый месяц"}
 
-func (b *Bot) serversScreen(ctx context.Context) (string, telegram.Keyboard) {
+func (b *Bot) serversScreen(ctx context.Context, page int) (string, telegram.Keyboard) {
 	var sb strings.Builder
 	now := b.d.Users.Now()
 	sb.WriteString("🌍 <b>Серверы</b>\n\n")
@@ -411,8 +452,12 @@ func (b *Bot) serversScreen(ctx context.Context) (string, telegram.Keyboard) {
 		m := b.d.Billing.Main(ctx)
 		sb.WriteString(billingLine(m.PaidUntil, m.Price, now))
 	}
-	var kb telegram.Keyboard
-	for _, n := range b.nodes(ctx) {
+	kb := telegram.Keyboard{{btn("Графики · главный", "plot:0:1")}}
+	nodes := b.nodes(ctx)
+	const size = 5
+	last := max(0, (len(nodes)-1)/size)
+	page = max(0, min(page, last))
+	for _, n := range nodes[page*size : min(len(nodes), (page+1)*size)] {
 		sb.WriteString("\n" + nodeLine(n) + "\n")
 		if n.Online && n.Health != nil {
 			sb.WriteString(sysLine(n.Health.System))
@@ -421,18 +466,23 @@ func (b *Bot) serversScreen(ctx context.Context) (string, telegram.Keyboard) {
 			}
 			sb.WriteString("\n")
 			if n.ApplyError != "" {
-				sb.WriteString("⚠️ " + esc(n.ApplyError) + "\n")
+				sb.WriteString("⚠️ Не применены настройки\n")
+			} else if !n.InSync {
+				sb.WriteString("Ожидает синхронизации\n")
+			} else {
+				sb.WriteString("Синхронизирован\n")
 			}
 		}
 		sb.WriteString(billingLine(n.PaidUntil, n.Price, now))
+		kb = append(kb, []telegram.Button{btn("Графики · "+n.Name, fmt.Sprintf("plot:%d:1", n.ID))})
 		if n.Online {
-			kb = append(kb, []telegram.Button{btn("⚙️ Перезапустить ядра: "+n.Name, "nr:"+strconv.FormatInt(n.ID, 10))})
+			kb = append(kb, []telegram.Button{btn("Перезапустить ядра", "nr:"+strconv.FormatInt(n.ID, 10)), btn("Обновить агент", fmt.Sprintf("nu:%d", n.ID))})
 		}
 	}
-	if b.d.Nodes == nil || len(b.nodes(ctx)) == 0 {
+	if len(nodes) == 0 {
 		sb.WriteString("\n<i>Других серверов нет. Их добавляют в панели на вкладке «Серверы».</i>")
 	}
-	kb = append(kb, []telegram.Button{btn("🔄 Обновить", "sv"), btn("Меню", "m")})
+	kb = append(botPages(kb, "sv", page, last), []telegram.Button{btn("🔄 Обновить", fmt.Sprintf("sv:%d", page)), btn("Меню", "m")})
 	return sb.String(), kb
 }
 

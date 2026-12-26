@@ -68,6 +68,9 @@ func SingBox(inbounds []store.Inbound, users []store.User, rt Routing) ([]byte, 
 					o["type"] = "socks"
 					o["server"], o["server_port"] = "127.0.0.1", c.Bridge.Port
 					o["username"], o["password"] = c.Bridge.User, c.Bridge.Password
+					if strings.HasPrefix(k, "group_") && u.EffectiveSpeedMbps() > 0 && SpeedMark(u.ID) != 0 {
+						o["username"] = groupLogin(u.ID)
+					}
 				}
 			}
 			if o["type"] == "direct" {

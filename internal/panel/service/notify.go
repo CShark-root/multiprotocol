@@ -56,6 +56,8 @@ var defaultNotify = []string{EventCoreDown, EventCoreUp, EventUserLimited, Event
 
 // Notifier sends events to Telegram and the daily backup.
 type Notifier struct {
+	// Accessed only by the single runEvents worker.
+	repeats  map[[32]byte]botRepeat
 	pending  chan store.Event
 	skipped  atomic.Uint64
 	store    *store.Store
@@ -190,6 +192,12 @@ func (n *Notifier) runEvents(ctx context.Context) {
 }
 
 func (n *Notifier) onEvent(parent context.Context, e store.Event) {
+	switch e.Type {
+	case EventCoreUp, EventNodeUp, EventWarpRecovered, EventAmneziaUp, EventCertIssued, EventCoresUpdated, EventGeoUpdated:
+		// A new outage following a recovery needs a fresh notification,
+		// even if the recovery notification itself is disabled.
+		clear(n.repeats)
+	}
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 	s := n.Get(ctx)
@@ -214,15 +222,57 @@ func (n *Notifier) onEvent(parent context.Context, e store.Event) {
 		}
 	}
 	text := "<b>" + esc(n.host) + "</b>\n" + esc(eventText(e, name))
-	var err error
-	if kb := eventButtons(e); kb != nil && s.Control && s.ChatID > 0 {
-		_, err = telegram.New(s.Token).SendMenu(ctx, s.ChatID, text, kb)
-	} else {
-		err = telegram.New(s.Token).Send(ctx, s.ChatID, text)
+	var kb telegram.Keyboard
+	if s.Control && s.ChatID > 0 {
+		kb = eventButtons(e)
 	}
-	if err != nil {
+	if err := n.sendNotice(ctx, telegram.New(s.Token), s, e.Type, text, kb, time.Now()); err != nil {
 		n.log.Warn("telegram notification", "err", err)
 	}
+}
+
+type botRepeat struct {
+	id      int64
+	count   int
+	expires time.Time
+}
+
+type noticeSender interface {
+	SendMenu(context.Context, int64, string, telegram.Keyboard) (int64, error)
+	EditMenu(context.Context, int64, int64, string, telegram.Keyboard) error
+}
+
+func (n *Notifier) sendNotice(ctx context.Context, bot noticeSender, s TelegramSettings, typ, text string, kb telegram.Keyboard, now time.Time) error {
+	switch typ {
+	case EventCoreDown, EventCoresRollback, EventNodeDown, EventWarpRestarted, EventHopFailed, EventAmneziaDown, EventCertFailed, EventGeoFailed:
+	default:
+		_, err := bot.SendMenu(ctx, s.ChatID, text, kb)
+		return err
+	}
+	if n.repeats == nil {
+		n.repeats = make(map[[32]byte]botRepeat)
+	}
+	for k, old := range n.repeats {
+		if !now.Before(old.expires) {
+			delete(n.repeats, k)
+		}
+	}
+	key := botStamp([]any{s.Token, s.ChatID, typ, text, kb})
+	if old, ok := n.repeats[key]; ok {
+		old.count++
+		update := fmt.Sprintf("%s\n\nПовторений — %d · %s", text, old.count, now.Local().Format("15:04:05"))
+		if err := bot.EditMenu(ctx, s.ChatID, old.id, update, kb); err == nil {
+			n.repeats[key] = old
+			return nil
+		}
+		// The message may have been deleted. Recreate it once.
+		delete(n.repeats, key)
+	}
+	id, err := bot.SendMenu(ctx, s.ChatID, text, kb)
+	if err == nil && id > 0 && len(n.repeats) < 128 {
+		n.repeats[key] = botRepeat{id: id, expires: now.Add(5 * time.Minute)}
+	}
+	return err
 }
 
 // eventButtons — кнопки под уведомлением, чтобы сразу отреагировать
@@ -236,9 +286,9 @@ func eventButtons(e store.Event) telegram.Keyboard {
 	case EventUserExpired:
 		return telegram.Keyboard{{nb("+30 дней", "x:"+uid+":30"), nb("+90 дней", "x:"+uid+":90")}, {nb("Открыть", "c:"+uid)}}
 	case EventCoreDown, EventCoresRollback:
-		return telegram.Keyboard{{nb("⚙️ Перезапустить ядра", "rc"), nb("🛠 Обслуживание", "mt")}}
+		return telegram.Keyboard{{nb("⚙️ Перезапустить ядра", "rc"), nb("🛠 Обслуживание", "mt")}, {nb("Ошибки", "err:all")}}
 	case EventWarpRestarted:
-		return telegram.Keyboard{{nb("🌐 Проверить WARP", "wc")}}
+		return telegram.Keyboard{{nb("🌐 Проверить WARP", "wc"), nb("Маршруты", "rt:0")}}
 	case EventNodeDown, EventBillingDue:
 		return telegram.Keyboard{{nb("🌍 Серверы", "sv")}}
 	}
