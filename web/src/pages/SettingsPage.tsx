@@ -31,7 +31,7 @@ export function SettingsPage() {
   }, [hash])
   return (
     <>
-      <PageHeader title={t('settings.title')} subtitle={t('settings.subtitle')} />
+      <PageHeader title={t('settings.title')} subtitle={t('settings.subtitle')} actions={<Button variant="secondary" onClick={() => navigate({ to: '/welcome' })}>{t('welcome.title')}</Button>} />
       <div className="mx-auto max-w-3xl">
         <Tabs tabs={tabs} value={tab} onChange={chooseTab} label={(v) => t(`settings.tab_${v}`)} />
         <div className="space-y-4">
@@ -139,7 +139,7 @@ function LoadState({ query }: { query: { isError: boolean; isFetching: boolean; 
   )
 }
 
-function AddressCard() {
+export function AddressCard({ host, onHost }: { host?: string; onHost?: (v: string) => void } = {}) {
   const { t } = useTranslation()
   const q = useQuery({ queryKey: ['settings', 'panel'], queryFn: api.settings.panel })
   const [form, setForm] = useState<PanelSettings | null>(null)
@@ -151,7 +151,7 @@ function AddressCard() {
   }, [q.data, form])
 
   const save = useMutation({
-    mutationFn: (password: string) => api.settings.savePanel({ ...form!, password }),
+    mutationFn: (password: string) => api.settings.savePanel({ ...form!, publicHost: host ?? form!.publicHost, password }),
     // A port or address problem is shown at its field: close the prompt.
     onError: (e) => e instanceof ApiError && ['port', 'publicHost'].includes(e.field ?? '') && setAsking(false),
     onSuccess: (r) => {
@@ -178,7 +178,7 @@ function AddressCard() {
         }}
       >
         <Field label={t('settings.publicHost')} hint={t('settings.publicHostHint')} error={err('publicHost')}>
-          {(id) => <Input id={id} value={form.publicHost} onChange={(e) => set('publicHost', e.target.value.trim())} />}
+          {(id) => <Input id={id} value={host ?? form.publicHost} onChange={(e) => onHost ? onHost(e.target.value.trim()) : set('publicHost', e.target.value.trim())} />}
         </Field>
         <div className="grid gap-4 sm:grid-cols-[8rem_1fr]">
           <Field label={t('settings.port')} error={err('port')}>
@@ -327,7 +327,7 @@ function PasswordCard() {
   )
 }
 
-function TotpCard() {
+export function TotpCard() {
   const { t } = useTranslation()
   const qc = useQueryClient()
   const account = useQuery({ queryKey: ['account'], queryFn: api.account.get })
@@ -511,7 +511,7 @@ function SessionsCard() {
   )
 }
 
-function DomainCard() {
+export function DomainCard() {
   const { t, i18n } = useTranslation()
   const qc = useQueryClient()
   const lng = i18n.language
@@ -1118,7 +1118,7 @@ function TelegramCard() {
 }
 
 // CoresAutoCard — ночная проверка и установка новых версий ядер.
-function CoresAutoCard() {
+export function CoresAutoCard() {
   const { t, i18n } = useTranslation()
   const qc = useQueryClient()
   const q = useQuery({ queryKey: ['cores-auto'], queryFn: api.update.coresAuto, refetchInterval: 30_000 })

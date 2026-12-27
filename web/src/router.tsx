@@ -2,6 +2,7 @@ import { QueryClient, queryOptions } from '@tanstack/react-query'
 import { Outlet, createRootRouteWithContext, createRoute, createRouter, redirect } from '@tanstack/react-router'
 import { api, basePath } from '@/lib/api'
 import { AppShell } from '@/components/AppShell'
+import { WelcomePage } from '@/pages/WelcomePage'
 import { LoginPage, SetupPage } from '@/pages/AuthPages'
 import { DashboardPage } from '@/pages/DashboardPage'
 import { UsersPage } from '@/pages/UsersPage'
@@ -43,18 +44,21 @@ const loginRoute = createRoute({
   component: LoginPage,
 })
 
+async function requireAdmin({ context }: { context: { queryClient: QueryClient } }) {
+  const s = await context.queryClient.ensureQueryData(authStateQuery)
+  if (s.setupRequired) throw redirect({ to: '/setup' })
+  if (!s.authenticated || !s.admin) throw redirect({ to: '/login' })
+  return { admin: s.admin }
+}
+
 const appRoute = createRoute({
   getParentRoute: () => rootRoute,
   id: '_app',
-  beforeLoad: async ({ context }) => {
-    const s = await context.queryClient.ensureQueryData(authStateQuery)
-    if (s.setupRequired) throw redirect({ to: '/setup' })
-    if (!s.authenticated || !s.admin) throw redirect({ to: '/login' })
-    return { admin: s.admin }
-  },
+  beforeLoad: requireAdmin,
   component: AppShell,
 })
 
+const welcomeRoute = createRoute({ getParentRoute: () => rootRoute, beforeLoad: requireAdmin, path: '/welcome', component: WelcomePage })
 const dashboardRoute = createRoute({ getParentRoute: () => appRoute, path: '/', component: DashboardPage })
 const usersRoute = createRoute({
   getParentRoute: () => appRoute,
@@ -74,7 +78,7 @@ const routingRoute = createRoute({ getParentRoute: () => appRoute, path: '/routi
 const amneziaRoute = createRoute({ getParentRoute: () => appRoute, path: '/amnezia', component: AmneziaPage })
 const serversRoute = createRoute({ getParentRoute: () => appRoute, path: '/nodes', component: ServersPage })
 
-const routeTree = rootRoute.addChildren([setupRoute, loginRoute, appRoute.addChildren([dashboardRoute, usersRoute, inboundsRoute, logsRoute, settingsRoute, routingRoute, amneziaRoute, serversRoute])])
+const routeTree = rootRoute.addChildren([setupRoute, loginRoute, welcomeRoute, appRoute.addChildren([dashboardRoute, usersRoute, inboundsRoute, logsRoute, settingsRoute, routingRoute, amneziaRoute, serversRoute])])
 
 export const router = createRouter({
   routeTree,

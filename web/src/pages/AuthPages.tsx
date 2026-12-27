@@ -2,7 +2,8 @@ import { useState, type FormEvent, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate } from '@tanstack/react-router'
 import { useQueryClient } from '@tanstack/react-query'
-import { ArrowLeft, ArrowRight, ArchiveRestore, Shield, SlidersHorizontal } from 'lucide-react'
+import logo from '@/logo.svg'
+import { ArrowLeft, ArrowRight, ArchiveRestore, SlidersHorizontal } from 'lucide-react'
 import { getTheme, setLanguage, setTheme, type Theme } from '@/lib/prefs'
 import { SetupMigration } from '@/components/SetupMigration'
 import { ApiError, api, type Admin, type AuthState } from '@/lib/api'
@@ -13,9 +14,7 @@ function AuthLayout({ title, text, children }: { title: string; text: string; ch
     <div className="flex min-h-dvh items-center justify-center px-4 py-10">
       <div className="w-full max-w-sm">
         <div className="mb-6 flex flex-col items-center text-center">
-          <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-primary text-primary-foreground">
-            <Shield className="h-5 w-5" />
-          </div>
+          <img src={logo} className="mb-4 h-10 w-14" alt="MultiProtocol" />
           <h1 className="text-2xl font-semibold tracking-tight">{title}</h1>
           <p className="mt-1.5 text-sm text-muted-foreground">{text}</p>
         </div>
@@ -28,9 +27,9 @@ function AuthLayout({ title, text, children }: { title: string; text: string; ch
 function useSignedIn() {
   const qc = useQueryClient()
   const navigate = useNavigate()
-  return (admin: Admin, to: '/' | '/inbounds' | '/settings' = '/') => {
+  return (admin: Admin, to: '/' | '/welcome' = '/') => {
     qc.setQueryData<AuthState>(['auth', 'state'], { setupRequired: false, authenticated: true, admin })
-    navigate({ to })
+    navigate({ to, replace: to === '/welcome' })
   }
 }
 
@@ -38,9 +37,8 @@ export function SetupPage() {
   const { t, i18n } = useTranslation()
   const qc = useQueryClient()
   const available = qc.getQueryData<AuthState>(['auth', 'state'])?.migrationAvailable
-  const [step, setStep] = useState<'start' | 'admin' | 'finish' | 'migrate'>('start')
+  const [step, setStep] = useState<'start' | 'admin' | 'migrate'>('start')
   const [theme, chooseTheme] = useState<Theme>(getTheme)
-  const [destination, setDestination] = useState<'/' | '/inbounds' | '/settings'>('/')
   const signedIn = useSignedIn()
   const [username, setUsername] = useState('admin')
   const [password, setPassword] = useState('')
@@ -62,19 +60,11 @@ export function SetupPage() {
       setErrors({ repeat: t('auth.passwordMismatch') })
       return
     }
-    if (step === 'admin') {
-      setErrors({})
-      setStep('finish')
-      return
-    }
     setBusy(true)
     setErrors({})
     try {
       const { admin } = await api.setup(username, password)
-      if (destination === '/settings') {
-        try { localStorage.setItem('settings.tab', 'security') } catch { /* Private browsing. */ }
-      }
-      signedIn(admin, destination)
+      signedIn(admin, '/welcome')
     } catch (err) {
       const field = err instanceof ApiError && err.field ? err.field : 'form'
       setStep('admin')
@@ -108,31 +98,6 @@ export function SetupPage() {
       <SetupMigration back={() => setStep('start')} />
     </AuthLayout>
   )
-  if (step === 'finish') return (
-    <AuthLayout title={t('wizard.finish')} text={t('wizard.review', { name: username })}>
-      <form className="space-y-5" onSubmit={submit}>
-        <fieldset disabled={busy}>
-          <legend className="mb-2 text-sm font-medium">{t('wizard.theme')}</legend>
-          <div className="flex flex-wrap gap-1">
-            {(['system', 'light', 'dark'] as const).map(v => (
-              <Button key={v} type="button" size="sm" variant={theme === v ? 'primary' : 'secondary'} aria-pressed={v === theme}
-                onClick={() => { chooseTheme(v); setTheme(v) }}>{t(`nav.theme.${v}`)}</Button>
-            ))}
-          </div>
-        </fieldset>
-        <fieldset disabled={busy} className="space-y-2">
-          <legend className="mb-2 text-sm font-medium">{t('wizard.open')}</legend>
-          {([['/', 'nav.dashboard'], ['/inbounds', 'nav.inbounds'], ['/settings', 'wizard.security']] as const).map(([url, label]) => (
-            <label key={url} className="flex cursor-pointer items-center gap-2 rounded-xl border p-3 text-sm">
-              <input type="radio" name="destination" checked={destination === url} onChange={() => setDestination(url)} />{t(label)}
-            </label>
-          ))}
-        </fieldset>
-        <Button type="submit" className="w-full" disabled={busy}>{t('auth.create')}</Button>
-        <Button type="button" variant="ghost" className="w-full" disabled={busy} onClick={() => setStep('admin')}><ArrowLeft className="size-4" />{t('wizard.back')}</Button>
-      </form>
-    </AuthLayout>
-  )
   return (
     <AuthLayout title={t('wizard.admin')} text={t('auth.setupText')}>
       <form onSubmit={submit} className="space-y-4">
@@ -148,10 +113,18 @@ export function SetupPage() {
           {(id) => <Input id={id} type="password" value={repeat} onChange={(e) => setRepeat(e.target.value)} autoComplete="new-password" required />}
         </Field>
         {errors.form && <p className="text-sm text-destructive">{errors.form}</p>}
+        <fieldset className="space-y-2">
+          <legend className="text-sm font-medium">{t('wizard.theme')}</legend>
+          <div className="flex flex-wrap gap-1">
+            {(['system','light','dark'] as const).map(v => <Button key={v} type="button" size="sm"
+              variant={theme === v ? 'primary' : 'secondary'} aria-pressed={v === theme}
+              onClick={() => { chooseTheme(v); setTheme(v) }}>{t(`nav.theme.${v}`)}</Button>)}
+          </div>
+        </fieldset>
         <Button type="submit" className="w-full" disabled={busy}>
-          {t('wizard.next')}<ArrowRight className="size-4" />
+          {t('auth.create')}<ArrowRight className="size-4" />
         </Button>
-        <Button type="button" variant="ghost" className="w-full" onClick={() => setStep('start')}><ArrowLeft className="size-4" />{t('wizard.back')}</Button>
+        <Button type="button" variant="ghost" className="w-full" disabled={busy} onClick={() => setStep('start')}><ArrowLeft className="size-4" />{t('wizard.back')}</Button>
       </form>
     </AuthLayout>
   )
