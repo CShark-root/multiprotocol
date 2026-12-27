@@ -94,3 +94,21 @@
     backdrop-filter: blur(2px);
   }
 }
+
+dialog:has(.history-view) {
+  width: min(46rem, 100vw - 2rem);
+}
+.history-view [role=group] {
+  background: var(--muted);
+  padding: 4px;
+  border-radius: 12px;
+}
+.history-view [role=group] button {
+  flex: auto;
+  box-shadow: none;
+}
+.history-view [role=group] [aria-pressed=true] {
+  background: var(--card);
+  color: var(--foreground);
+  box-shadow: 0 1px 3px #0001;
+}

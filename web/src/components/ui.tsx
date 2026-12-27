@@ -36,7 +36,7 @@ export function Button({
 }
 
 export function Card({ className, children }: { className?: string; children: ReactNode }) {
-  return <div className={cn('rounded-2xl border bg-card p-5', className)}>{children}</div>
+  return <div className={cn('rounded-lg border bg-card p-5', className)}>{children}</div>
 }
 
 export function Input({ className, ...props }: InputHTMLAttributes<HTMLInputElement>) {

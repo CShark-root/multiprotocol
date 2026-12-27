@@ -23,7 +23,7 @@ export function HistoryButton({ node = 0, name, metric = 'load', children }: His
         <div className="relative min-w-0 [&>div]:h-full">
           {children}
           <button type="button" aria-label={label} aria-haspopup="dialog" title={title}
-            className="absolute inset-0 cursor-pointer rounded-2xl hover:ring-1 hover:ring-ring" onClick={() => setOpen(true)} />
+            className="absolute inset-0 cursor-pointer rounded-lg hover:ring-1 hover:ring-ring" onClick={() => setOpen(true)} />
         </div>
       ) : (
         <Button size="sm" variant="ghost" aria-label={label} aria-haspopup="dialog" onClick={() => setOpen(true)}>
@@ -42,13 +42,14 @@ function HistoryView({ node, initial }: { node: number; initial: Metric }) {
   const [period, setPeriod] = useState<ServerHistoryPeriod>('1h')
   const [metric, setMetric] = useState(initial)
   const q = useQuery({
+    enabled: metric !== 'uptime',
     queryKey: ['server-history', node, period],
     queryFn: () => api.serverHistory(node, period),
     staleTime: 15_000,
     refetchInterval: 60_000,
   })
   return (
-    <div className="space-y-4 text-sm">
+    <div className="history-view space-y-4 text-sm">
       <div className="flex flex-wrap gap-1" role="group" aria-label={t('serverHistory.period')}>
         {(Object.keys(periods) as ServerHistoryPeriod[]).map(id => (
           <Button key={id} size="sm" variant={id === period ? 'primary' : 'ghost'} aria-pressed={id === period} onClick={() => setPeriod(id)}>
@@ -59,7 +60,7 @@ function HistoryView({ node, initial }: { node: number; initial: Metric }) {
       <Select aria-label={t('serverHistory.metric')} value={metric} onChange={e => setMetric(e.target.value as Metric)}>
         {metrics.map(id => <option key={id} value={id}>{t(`serverHistory.${id}`)}</option>)}
       </Select>
-      {q.isPending ? <p role="status">{t('common.loading')}</p> : q.isError ? (
+      {metric === 'uptime' ? <UptimeView node={node} period={period} /> : q.isPending ? <p role="status">{t('common.loading')}</p> : q.isError ? (
         <div role="alert" className="flex flex-wrap items-center gap-2">
           {t('common.error')}
           <Button size="sm" variant="secondary" disabled={q.isFetching} onClick={() => q.refetch()}>{t('common.retry')}</Button>
@@ -70,35 +71,82 @@ function HistoryView({ node, initial }: { node: number; initial: Metric }) {
   )
 }
 
-function HistoryPlot({ data, metric }: { data: ServerHistory; metric: Metric }) {
+function UptimeView({ node, period }: { node: number; period: ServerHistoryPeriod }) {
+  const { t, i18n } = useTranslation()
+  const q = useQuery({
+    queryKey: ['uptime-history', node, period],
+    queryFn: () => api.uptimeHistory(node, period),
+    staleTime: 15_000,
+    refetchInterval: 60_000,
+  })
+  if (q.isPending) return <p role="status">{t('common.loading')}</p>
+  if (q.isError) return <div role="alert">{t('common.error')} <Button size="sm" onClick={() => q.refetch()}>{t('common.retry')}</Button></div>
+  const report = q.data
+  if (!report.latest) return <p>{t('serverHistory.empty')}</p>
+  const stamp = new Intl.DateTimeFormat(i18n.language, { dateStyle: 'medium', timeStyle: 'short' })
+  const time = (ts: number) => stamp.format(ts * 1000)
+  return <>
+    <div>
+      <strong className="text-2xl font-semibold">{formatDuration(report.seconds, i18n.language)}</strong>
+      <p className="mt-1">{t('serverHistory.boot', { time: time(report.latest - report.seconds) })}</p>
+      <p className="text-xs text-muted-foreground">{t('serverHistory.lastSample')} · {time(report.latest)}</p>
+    </div>
+    <dl className="space-y-2 border-y py-3">
+      <div className="flex justify-between gap-2"><dt>{t('serverHistory.restartCount')}</dt><dd className="font-semibold">{report.restarts}</dd></div>
+      <div className="flex justify-between gap-2"><dt>{t('serverHistory.missingMinutes')}</dt><dd className="font-semibold">{report.missing}</dd></div>
+    </dl>
+    {report.total > report.events.length && <p>{t('serverHistory.recentEvents', { count: report.total })}</p>}
+    {!!report.events.length && <ul className="max-h-48 space-y-3 overflow-auto">
+      {report.events.map(e => <li key={e.kind + e.start} className="flex flex-wrap justify-between gap-x-3">
+        <span>{t(e.kind === 'restart' ? 'serverHistory.restartEvent' : 'serverHistory.gapEvent')}</span>
+        <span className="text-muted-foreground">{time(e.start)}{e.kind === 'gap' && ' – ' + time(e.end)}</span>
+      </li>)}
+    </ul>}
+    <p className="text-xs text-muted-foreground">{t('serverHistory.gapHint')}</p>
+  </>
+}
+
+function HistoryPlot({ data, metric }: { data: ServerHistory; metric: Exclude<Metric, 'uptime'> }) {
   const { t, i18n } = useTranslation()
   const { from, end, step, buckets } = data
   const [selected, setSelected] = useState<number | null>(null)
   const [table, setTable] = useState(false)
   const count = (end - from) / step
-  const index = selected === null ? count - 1 : Math.max(0, Math.min(count - 1, Math.floor((selected - from) / step)))
+  const available = buckets.filter(b => b[metric] != null).map(b => b.start).sort((a,b) => a-b)
+  const current = selected !== null && available.includes(selected) ? selected : available.at(-1) ?? from
+  const index = (current - from) / step
+  const position = available.indexOf(current)
+  const pick = (el: HTMLDivElement, x: number) => {
+    const rect = el.getBoundingClientRect()
+    const ts = from + Math.floor((x - rect.left) * count / rect.width) * step
+    setSelected(available.reduce((a,b) => Math.abs(b-ts) < Math.abs(a-ts) ? b : a))
+  }
   const byTime = new Map(buckets.map(b => [b.start, b]))
   const times = Array.from({ length: count }, (_, i) => from + i * step)
-  const point = byTime.get(times[index])
+  const point = byTime.get(current)
   const pct = metric === 'load' || metric === 'memory' || metric === 'disk'
   const lng = i18n.language
   const label = (v?: number | null) => v == null ? t('serverHistory.missing') : pct
     ? v.toLocaleString(lng, { maximumFractionDigits: 1 }) + '%'
-    : metric === 'uptime' ? formatDuration(Math.round(v), lng) : formatBitrate(v, lng)
+    : formatBitrate(v, lng)
   const stamp = new Intl.DateTimeFormat(lng, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
   const time = (ts: number) => stamp.format(ts * 1000)
+  if (!available.length) return <p>{t('serverHistory.noMetric')}</p>
   const values = buckets.flatMap(b => b[metric] == null ? [] : [b[metric]])
   const max = Math.max(pct ? 100 : 1, ...values)
   const restarts = buckets.reduce((sum, b) => sum + b.restarts, 0)
   return (
     <>
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <b className="tabular-nums">{label(point?.[metric])}</b>
+        <div className="flex flex-wrap items-baseline gap-x-3">
+          <strong className="text-2xl font-semibold tracking-tight tabular-nums">{label(point?.[metric])}</strong>
+          {point && <span className="text-xs text-muted-foreground">{time(current)}</span>}
+        </div>
         <button type="button" className="text-xs text-primary hover:underline" onClick={() => setTable(!table)}>
           {table ? t('chart.asChart') : t('chart.asTable')}
         </button>
       </div>
-      {!values.length ? <p>{t('serverHistory.noMetric')}</p> : table ? (
+      {table ? (
         <div className="max-h-60 overflow-auto">
           <table className="w-full text-xs tabular-nums">
             <thead><tr className="text-left"><th>{t('serverHistory.point')}</th><th className="text-right">{t(`serverHistory.${metric}`)}</th></tr></thead>
@@ -110,37 +158,42 @@ function HistoryPlot({ data, metric }: { data: ServerHistory; metric: Metric }) 
       ) : (
         <div className="space-y-2">
           <div className="text-xs text-muted-foreground">{label(max)}</div>
-          <div className="relative h-32 cursor-crosshair border-y bg-muted/40"
-            onPointerMove={e => {
-              if (e.pointerType === 'touch') return
-              const box = e.currentTarget.getBoundingClientRect()
-              setSelected(from + Math.floor((e.clientX - box.left) * count / box.width) * step)
+          <div className="relative h-44 cursor-crosshair touch-pan-y border-y" tabIndex={0} role="slider"
+            aria-label={t('serverHistory.point')} aria-valuemin={0} aria-valuemax={available.length - 1}
+            aria-valuenow={position} aria-valuetext={time(current) + ' · ' + label(point?.[metric])}
+            onKeyDown={e => {
+              const moves: Record<string,number> = { ArrowLeft:-1, ArrowDown:-1, ArrowRight:1, ArrowUp:1, Home:-position, End:available.length }
+              if (!Object.hasOwn(moves,e.key)) return
+              e.preventDefault()
+              setSelected(available[Math.max(0, Math.min(available.length-1, position+moves[e.key]))])
             }}
-            onClick={e => {
-              const box = e.currentTarget.getBoundingClientRect()
-              setSelected(from + Math.floor((e.clientX - box.left) * count / box.width) * step)
-            }}>
+            onPointerMove={e => pick(e.currentTarget,e.clientX)}
+            onPointerDown={e => pick(e.currentTarget,e.clientX)}
+            onPointerLeave={e => { if (e.pointerType === 'mouse') setSelected(null) }}>
             <svg aria-hidden className="size-full" viewBox={`0 0 ${count} 100`} preserveAspectRatio="none">
-              <rect x={index} y={0} width={1} height={100} fill="currentColor" opacity={0.25} />
-              {buckets.map(b => {
-                const value = b[metric]
+              {[25,50,75].map(y => <line key={y} x2={count} y1={y} y2={y} stroke="var(--border)" vectorEffect="non-scaling-stroke" strokeDasharray="3 4" />)}
+              {times.map((ts,i) => {
+                const value = byTime.get(ts)?.[metric]
                 if (value == null) return null
-                const height = Math.max(1, value * 100 / max)
-                return <rect key={b.start} x={(b.start - from) / step} width={0.9} y={100 - height} height={height}
-                  fill="var(--chart)" opacity={b.count * 60 < step ? 0.55 : 1} />
+                const y = 99 - value * 98 / max
+                const next = byTime.get(ts+step)?.[metric]
+                const y2 = next == null ? y : 99 - next * 98 / max
+                const x = i + .5
+                const right = next == null ? x+.45 : x+1
+                return <g key={ts}>
+                  <path d={`M${x} 100 V${y} L${right} ${y2} V100Z`} fill="var(--chart)" opacity=".12"/>
+                  <line x1={x} y1={y} x2={right} y2={y2} stroke="var(--chart)" strokeWidth={2} strokeLinecap="round" vectorEffect="non-scaling-stroke"/>
+                </g>
               })}
             </svg>
+            <div className="absolute inset-y-0 border-l border-primary/60" style={{left: (index+.5)*100/count+'%'}}>
+              <span className="absolute size-3 -translate-1/2 rounded-full border-2 border-card bg-primary" style={{top: 99-(point?.[metric] ?? 0)*98/max+'%'}}/>
+            </div>
           </div>
           <div className="flex flex-wrap justify-between gap-1 text-xs text-muted-foreground">
             <span>{time(from)}</span><span>{time(end - 60)}</span>
           </div>
-          <input type="range" min={0} max={count - 1} value={index} className="w-full accent-primary"
-            aria-label={t('serverHistory.point')} aria-valuetext={time(times[index]) + ' · ' + label(point?.[metric])}
-            onChange={e => setSelected(from + Number(e.target.value) * step)} />
-          <div className="flex flex-wrap justify-between gap-1 text-xs tabular-nums">
-            <span>{time(times[index])}</span>
-            <span>{t('serverHistory.samples', { n: point?.count ?? 0, total: step / 60 })}</span>
-          </div>
+          {step > 60 && <div className="text-xs text-muted-foreground">{t('serverHistory.samples', { n: point?.count ?? 0, total: step / 60 })}</div>}
         </div>
       )}
       {restarts > 0 && <p className="text-xs text-warning">{t('serverHistory.restarts', { n: restarts })}</p>}

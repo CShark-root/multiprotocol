@@ -51,6 +51,11 @@ func TestServerHistoryAggregation(t *testing.T) {
 	put(1, 20, 3060)
 	put(1, 60, 3061)
 	put(7, 70, 200)
+	report, err := s.UptimeHistory(ctx, 0, base.Unix()-60, base.Unix()+540)
+	must(t, err)
+	if report.Latest != base.Unix()+420 || report.Seconds != 200 || report.Missing != 6 || report.Restarts != 1 || report.Total != 3 || report.Events[1].Start != base.Unix()+120 || report.Events[1].End != base.Unix()+420 {
+		t.Fatalf("uptime: %+v", report)
+	}
 	rows, err := s.ServerHistory(ctx, 0, base.Unix(), base.Unix()+540, 180)
 	must(t, err)
 	if len(rows) != 2 || rows[0].Count != 2 || *rows[0].Memory != 50 || rows[0].Load != nil || rows[1].Start != base.Unix()+360 || rows[1].Restarts != 1 {

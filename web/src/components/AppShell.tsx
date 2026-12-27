@@ -21,6 +21,7 @@ import {
   Users,
   X,
 } from 'lucide-react'
+import logo from '@/logo.svg'
 import { api } from '@/lib/api'
 import { getTheme, setLanguage, setTheme, type Theme } from '@/lib/prefs'
 import { cn } from '@/lib/utils'
@@ -40,13 +41,8 @@ export function AmneziaIcon({ className }: { className?: string }) {
   )
 }
 
-// Logo — минималистичная буква «M» в скруглённом квадрате.
 export function Logo({ className }: { className?: string }) {
-  return (
-    <div className={cn('flex h-8 w-8 shrink-0 select-none items-center justify-center rounded-[10px] bg-primary text-[17px] font-semibold tracking-tighter text-primary-foreground', className)}>
-      M
-    </div>
-  )
+  return <img src={logo} alt="" className={cn('h-8 w-10 shrink-0 select-none object-contain', className)} />
 }
 
 // Меню по группам, как на макете.
@@ -219,7 +215,7 @@ export function AppShell() {
           <Menu className="h-5 w-5" />
         </Button>
         <div className="flex items-center gap-2">
-          <Logo className="h-7 w-7 text-[15px]" />
+          <Logo className="h-7 w-9" />
           <span className="font-semibold tracking-tight">MultiProtocol</span>
         </div>
         <Button variant="ghost" size="icon" aria-label={t('palette.open')} onClick={() => setPalette(true)}>

@@ -27,6 +27,15 @@ func (s *server) serverHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	end := (time.Now().Unix()/60 + 1) * 60
 	from := end - period.minutes*60
+	if q.Get("metric") == "uptime" {
+		report, err := s.Store.UptimeHistory(r.Context(), id, from, end)
+		if err != nil {
+			s.handleError(w, r, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, report)
+		return
+	}
 	step := period.step * 60
 	rows, err := s.Store.ServerHistory(r.Context(), id, from, end, step)
 	if err != nil {

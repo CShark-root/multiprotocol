@@ -676,7 +676,7 @@ function UserDetails({ user, online, unknownOnline, onClose, onEdit }: { user: U
           </div>
         </div>
 
-        <div className="rounded-xl border p-3.5 text-sm">
+        <div className="rounded-lg border p-3.5 text-sm">
           <div className="flex items-center gap-2 font-medium">
             <OnlineDot entry={online} unknown={unknownOnline} />
             {online ? t('users.online') : t(unknownOnline ? 'dashboard.onlineUnknown' : 'users.offline')}
@@ -798,7 +798,7 @@ function SubFetches({ userId }: { userId: number }) {
   const q = useQuery({ queryKey: ['sub-fetches', userId], queryFn: () => api.users.fetches(userId) })
   const list = q.data ?? []
   return (
-    <div className="rounded-xl border p-3.5 text-sm">
+    <div className="rounded-lg border p-3.5 text-sm">
       <div className="font-medium">{t('users.fetches')}</div>
       {!q.isSuccess ? <QueryNotice query={q} /> : list.length === 0 ? (
         <p className="mt-1 text-xs text-muted-foreground">{t('users.fetchesNone')}</p>

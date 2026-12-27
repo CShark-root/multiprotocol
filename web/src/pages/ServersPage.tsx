@@ -170,7 +170,7 @@ function NodeCard({ n, panelVersion, onEdit, onRemove, onToken }: { n: ServerNod
     <Badge tone="danger">{t('servers.offline')}</Badge>
   )
   return (
-    <article id={`node-${n.id}`} tabIndex={-1} aria-label={n.name} className="scroll-mt-20 rounded-2xl target:ring-2 target:ring-ring">
+    <article id={`node-${n.id}`} tabIndex={-1} aria-label={n.name} className="scroll-mt-20 rounded-lg target:ring-2 target:ring-ring">
       <Card className="h-full">
       {askToken && (
         <Dialog open busy={token.isPending} onClose={() => setAskToken(false)} title={t('servers.tokenTitle', { name: n.name })}>

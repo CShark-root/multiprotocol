@@ -662,7 +662,7 @@ function DomainCard() {
             )}
 
             {d.cert?.active && !d.cert.staging && (
-              <div className="space-y-1.5 rounded-xl border p-3.5 text-xs text-muted-foreground">
+              <div className="space-y-1.5 rounded-lg border p-3.5 text-xs text-muted-foreground">
                 <div className="text-sm font-medium text-foreground">{t('domain.usesTitle')}</div>
                 <div>✓ {t('domain.usePanel', { domain: d.cert.domain })}</div>
                 <div>✓ {t('domain.useInbounds', { domain: d.cert.domain })}</div>
@@ -908,7 +908,7 @@ function UpdateCard() {
           </div>
         )}
         {busy ? (
-          <div className="space-y-3 rounded-xl border p-3.5">
+          <div className="space-y-3 rounded-lg border p-3.5">
             <div className="flex items-center justify-between gap-2 text-sm font-medium">
               <span>{doneTo ? t('update.doneTo', { version: doneTo }) : failedRun ? t('update.failedRun') : t('update.running')}</span>
               <span className="tabular-nums text-xs text-muted-foreground">{elapsed} c</span>

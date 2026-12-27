@@ -290,7 +290,7 @@ function TargetField(props: {
         )}
       </Field>
       {open && (
-        <div className="rounded-xl border bg-card p-3">
+        <div className="rounded-lg border bg-card p-3">
           <div className="flex items-start justify-between gap-3">
             <div>
               <div className="text-sm font-medium">{t('inbounds.finder.title')}</div>
@@ -600,7 +600,7 @@ function InboundDialog({ inbound, onClose, onSaved }: { inbound: Inbound | null;
                 </>
               )}
             </Field>
-            <div className="flex items-start justify-between gap-4 rounded-xl border p-3.5">
+            <div className="flex items-start justify-between gap-4 rounded-lg border p-3.5">
               <div>
                 <div className="text-sm font-medium">{t('inbounds.obfs')}</div>
                 <div className="text-xs text-muted-foreground">{t('inbounds.obfsHint')}</div>

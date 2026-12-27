@@ -59,7 +59,7 @@ export function DashboardPage() {
       />
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
-        <Link to="/users" search={{ status: 'online' }} className="rounded-xl hover:underline underline-offset-4 [&>div]:h-full">
+        <Link to="/users" search={{ status: 'online' }} className="rounded-lg hover:ring-1 hover:ring-ring [&>div]:h-full">
           <Stat
             icon={<Wifi className="h-4 w-4" />}
             label={t('dashboard.online')}
@@ -374,12 +374,23 @@ function ServerIP({ label, ip }: { label: string; ip: string }) {
   return (
     <button
       type="button"
-      onClick={() => setShown((v) => !v)}
+      aria-pressed={shown}
+      onPointerDown={e => {
+        if (shown && e.target !== e.currentTarget.lastElementChild) window.getSelection()?.removeAllRanges()
+      }}
+      onClick={e => {
+        const selection = window.getSelection()
+        if (shown && selection && !selection.isCollapsed && e.currentTarget.contains(selection.anchorNode)) {
+          if (e.detail) return
+          selection.removeAllRanges()
+        }
+        setShown(v => !v)
+      }}
       title={shown ? t('dashboard.ipHide') : t('dashboard.ipShow')}
       className="flex max-w-full items-center gap-2 rounded-full border bg-card px-3 py-1.5 text-sm transition-colors hover:bg-accent"
     >
-      <span className="shrink-0 text-xs font-medium text-muted-foreground">{label}</span>
-      <span className={'min-w-0 wrap-anywhere text-left font-mono transition-[filter] duration-200 ' + (shown ? '' : 'blur-[5px] select-none')}>{ip}</span>
+      <span className="shrink-0 select-none text-xs font-medium text-muted-foreground">{label}</span>
+      <span className={'min-w-0 wrap-anywhere text-left font-mono transition-[filter] duration-200 ' + (shown ? 'cursor-text select-text' : 'blur-[5px] select-none')}>{ip}</span>
     </button>
   )
 }

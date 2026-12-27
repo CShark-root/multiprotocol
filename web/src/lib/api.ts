@@ -498,6 +498,11 @@ export const api = {
     request<{ admin: Admin }>('POST', 'auth/login', code ? { username, password, code } : { username, password }),
   logout: () => request<void>('POST', 'auth/logout'),
   system: () => request<SystemInfo>('GET', 'system'),
+  uptimeHistory: (node: number, period: ServerHistoryPeriod) =>
+    request<{
+      latest: number; seconds: number; restarts: number; missing: number; total: number
+      events: { kind: 'gap' | 'restart'; start: number; end: number }[]
+    }>('GET', 'system/history' + query({ node: String(node), period, metric: 'uptime' })),
   serverHistory: (node: number, period: ServerHistoryPeriod) =>
     request<ServerHistory>('GET', 'system/history' + query({ node: String(node), period })),
   nodes: {

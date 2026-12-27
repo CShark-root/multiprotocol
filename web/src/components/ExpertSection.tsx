@@ -16,7 +16,7 @@ const defaultReality = { xver: 0, maxTimeDiff: 0, minClientVer: '', maxClientVer
 
 function Group({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <div className="space-y-3 rounded-xl border bg-card p-4">
+    <div className="space-y-3 rounded-lg border bg-card p-4">
       <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{title}</div>
       {children}
     </div>

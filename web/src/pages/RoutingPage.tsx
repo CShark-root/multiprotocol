@@ -326,7 +326,7 @@ function WarpCard({ s, edit, onServer, modeChanged }: CardProps & { onServer: (d
           {remove.isError && <p role="alert" className="text-sm text-destructive">{fail(remove.error)}</p>}
           {check.isError && <p role="alert" className="text-sm text-destructive">{fail(check.error)}</p>}
           {check.data && !modeChanged && !switching && (
-            <div className="space-y-1.5 rounded-xl border p-3.5">
+            <div className="space-y-1.5 rounded-lg border p-3.5">
               <TraceLine label={t('routing.checkDirect')} tr={check.data.direct} />
               {check.data.warp ? (
                 <TraceLine label={t('routing.checkWarp')} tr={check.data.warp} />
@@ -724,7 +724,7 @@ function DnsCard({ s, edit, raw, setRaw }: CardProps & { raw: string | null; set
             {extra.map((e, i) => {
               const preset = extraPresets.includes(e.server)
               return (
-                <div key={i} className="rounded-xl border p-3">
+                <div key={i} className="rounded-lg border p-3">
                   <div className="flex flex-wrap gap-2">
                     <Select
                       value={preset ? e.server : 'custom'}

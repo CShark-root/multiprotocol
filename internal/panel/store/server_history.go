@@ -81,3 +81,65 @@ func (s *Store) ServerHistory(ctx context.Context, nodeID, from, to, step int64)
 	}
 	return out, rows.Err()
 }
+
+// Uptime is a counter. Use individual samples, never a bucket average, to
+// estimate the boot time and preserve gaps even in the monthly view.
+type UptimeEvent struct {
+	Kind  string `json:"kind"`
+	Start int64  `json:"start"`
+	End   int64  `json:"end"`
+}
+type UptimeReport struct {
+	Latest   int64         `json:"latest"`
+	Seconds  int64         `json:"seconds"`
+	Restarts int           `json:"restarts"`
+	Missing  int64         `json:"missing"`
+	Events   []UptimeEvent `json:"events"`
+	Total    int           `json:"total"`
+}
+
+func (s *Store) UptimeHistory(ctx context.Context, nodeID, from, end int64) (UptimeReport, error) {
+	r := UptimeReport{Events: []UptimeEvent{}}
+	rows, err := s.db.QueryContext(ctx, `SELECT minute*60, uptime, restarted FROM server_history
+ WHERE node_id=? AND minute>=? AND minute<? AND uptime>0 ORDER BY minute DESC`, nodeID, from/60, end/60)
+	if err != nil {
+		return r, err
+	}
+	defer rows.Close()
+	add := func(kind string, start, stop int64) {
+		r.Total++
+		if len(r.Events) < 50 {
+			r.Events = append(r.Events, UptimeEvent{kind, start, stop})
+		}
+	}
+	// The current minute is still being collected.
+	next := end - 60
+	for rows.Next() {
+		var ts, seconds int64
+		var restart bool
+		if err := rows.Scan(&ts, &seconds, &restart); err != nil {
+			return r, err
+		}
+		if r.Latest == 0 {
+			r.Latest = ts
+			r.Seconds = seconds
+		}
+		if next > ts+60 {
+			r.Missing += (next - ts - 60) / 60
+			add("gap", ts+60, next)
+		}
+		if restart {
+			r.Restarts++
+			add("restart", ts, ts)
+		}
+		next = ts
+	}
+	if err := rows.Err(); err != nil {
+		return r, err
+	}
+	if next > from {
+		r.Missing += (next - from) / 60
+		add("gap", from, next)
+	}
+	return r, nil
+}
