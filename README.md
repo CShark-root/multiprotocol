@@ -2,9 +2,13 @@
 
 [Русское руководство](README.ru.md) · [Releases](https://github.com/CShark-root/multiprotocol/releases) · [License](LICENSE)
 
-MultiProtocol is a self-hosted VPN panel for people who run a server for themselves, family or friends. It manages Xray, Hysteria 2 and sing-box on one machine or across several VPSs.
+MultiProtocol is a self-hosted VPN panel for **Xray, Hysteria 2 and sing-box**. Manage users, traffic limits and routing on one Linux server or across several VPSs.
 
-Give each person a subscription link and choose which connections it includes. When you add a server or change a port, users can refresh their subscriptions instead of importing everything again.
+Give each person one subscription link. When you add a server or change a port, they can refresh the subscription in their app. WireGuard devices get a separate QR code or configuration file.
+
+![MultiProtocol dashboard with sample user counts, server load, daily traffic and core status](docs/dashboard-en.png)
+
+[Install](#install) · [Connect a device](#connect-your-first-device) · [Manage servers](#day-to-day-use) · [Move to another VPS](docs/migration.md)
 
 ## Install
 
@@ -18,7 +22,8 @@ The [installer](install.sh) downloads the latest release, checks its SHA-256 che
 
 1. Copy the full HTTPS address printed at the end of the installation. Keep the port and secret path in your bookmark.
 2. Open that address and compare the certificate fingerprint in your browser with the one printed in the terminal.
-3. Create your administrator account or restore a backup from another panel. For a first-run restore, use the setup code from the **new** server.
+3. Create your administrator account or restore a MultiProtocol backup. For a first-run restore, use the setup code from the **new** server.
+4. On a fresh setup, the wizard lets you keep the server IP, configure DuckDNS or enter your own domain. Review panel settings and enable two-factor authentication. Save each form separately. You can reopen the wizard from **Settings**.
 
 If you lose the address, run this on the server. It also shows the setup code while the panel is waiting for its first administrator.
 
