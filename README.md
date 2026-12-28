@@ -53,6 +53,14 @@ sudo -u panel panel show-url -data-dir /var/lib/panel
 
 [Connect a device](#connect-your-first-device) · [Update](#update) · [Back up and restore](#back-up-and-restore) · [Troubleshooting](#troubleshooting)
 
+## Панель управления VPN на своём сервере
+
+MultiProtocol — бесплатная панель для ВПН с открытым исходным кодом и русским интерфейсом. Установите её на VPS с Ubuntu или Debian, чтобы управлять Xray, Hysteria 2 и sing-box из браузера. Если у вас несколько серверов, подключите их к одной панели.
+
+Например, можно выдать пользователю одну подписку с VLESS + REALITY и Hysteria 2, задать лимит трафика и получать уведомления о новых устройствах в Telegram. Для WireGuard доступны QR-код и файл конфигурации. Пользователю не нужен доступ к панели.
+
+[Установка на VPS](README.ru.md#установка) · [Возможности панели](README.ru.md#возможности-панели) · [Переход с 3x-ui](docs/migration.md#с-3x-ui-на-multiprotocol) · [Перенос на другой сервер](docs/migration.md#перенос-при-первом-входе)
+
 ## Connect your first device
 
 Create an inbound, open its port in your VPS firewall, then create a user. Open the user's connection list to copy a subscription link, scan a QR code or download a profile. Treat these as credentials.
