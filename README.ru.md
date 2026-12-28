@@ -1,14 +1,23 @@
-# MultiProtocol
+<h1 align="center"><img src="web/src/logo.svg" width="46" alt=""> MultiProtocol</h1>
 
-[English](README.md) · [Релизы](https://github.com/CShark-root/multiprotocol/releases) · [Лицензия](LICENSE)
+<p align="center">
+  Своя VPN-панель для <strong>Xray, Hysteria 2 и sing-box</strong> на одном или нескольких VPS.
+</p>
 
-MultiProtocol — панель для своего VPN на **Xray, Hysteria 2 и sing-box**. В одном месте можно управлять пользователями, лимитами и маршрутизацией на одном или нескольких VPS.
+<p align="center">
+  <strong><a href="#установка">Установка</a></strong> ·
+  <a href="#возможности-панели">Возможности</a> ·
+  <a href="docs/migration.md">Перенос</a> ·
+  <a href="https://github.com/CShark-root/multiprotocol/releases/latest">Свежий релиз</a> ·
+  <a href="README.md">English</a>
+</p>
 
-У каждого пользователя своя ссылка на подписку. Если вы добавили сервер или сменили порт, достаточно обновить подписку в приложении. Для WireGuard можно скачать отдельный файл или отсканировать QR-код.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/dashboard-dark-ru.png">
+  <img src="docs/dashboard-ru.png" width="100%" alt="Обзор MultiProtocol на демоданных. Нагрузка сервера, трафик за месяц, активные пользователи и состояние ядер.">
+</picture>
 
-![Обзор панели на демоданных с нагрузкой сервера, трафиком и состоянием ядер](docs/dashboard-ru.png)
-
-[Установка](#установка) · [Перенос на другой VPS](docs/migration.md) · [Нагрузочные тесты](docs/load-test.md) · [Планы проекта](PLAN.md)
+Дайте пользователю одну ссылку на подписку. Если вы добавите сервер или смените порт, достаточно обновить подписку в приложении. Доступ к панели пользователю не нужен. Для WireGuard можно скачать файл конфигурации или отсканировать QR-код.
 
 ## Установка
 
@@ -33,7 +42,11 @@ curl -fsSL https://raw.githubusercontent.com/CShark-root/multiprotocol/main/inst
 | `PUBLIC_HOST=example.org` | адрес для ссылок клиентов, если автоопределение ошиблось |
 | `NODE_JOIN=код` | поставить не панель, а агента для вкладки «Серверы» (код даёт сама панель) |
 
-Пример: `curl -fsSL …/install.sh | sudo MP_VERSION=v0.1.32 bash`.
+Чтобы установить конкретную версию, например v0.2.0, укажите её в команде установки.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/CShark-root/multiprotocol/main/install.sh | sudo MP_VERSION=v0.2.0 bash
+```
 
 Перед установкой можно посмотреть сервер. Скрипт только читает и ничего не меняет:
 
@@ -49,9 +62,25 @@ curl -fsSL https://raw.githubusercontent.com/CShark-root/multiprotocol/main/scri
 
 Переезд с 3x-ui, на новый сервер и перенос Amnezia описаны в [docs/migration.md](docs/migration.md).
 
+## Возможности панели
+
+| Пользователи | Локальный DNS |
+| --- | --- |
+| <picture>  <source media="(prefers-color-scheme: dark)" srcset="docs/users-dark-ru.png">  <img src="docs/users-ru.png" width="100%" alt="Пользователи, расход трафика и скорость"></picture> | <picture>  <source media="(prefers-color-scheme: dark)" srcset="docs/dns-dark-ru.png">  <img src="docs/dns-ru.png" width="100%" alt="Выбор DNS-серверов и настройка кэша"></picture> |
+| Узнайте, кто сейчас онлайн, сколько трафика осталось и у кого истекает доступ. | Выберите несколько резолверов, включите кэш и задайте исключения для фильтров рекламы и угроз. |
+
+- **Устройства.** Если клиент передаёт HWID, панель может сообщить в Telegram о новом устройстве. Мягкий лимит предупреждает администратора и не блокирует доступ.
+- **Маршрутизация.** Отправляйте отдельные сайты через WARP или другой сервер. Проверьте в симуляторе, какое правило сработает для домена.
+- **Свой домен.** Подключите [Cloudflare](#cloudflare-dns-и-https) для обновления IPv4 и выпуска сертификатов. Для раздельных путей загрузки и отдачи есть [Split-XHTTP](#split-xhttp).
+
+[Все возможности](#что-умеет) · [Команды на сервере](#команды-на-сервере) · [Нагрузочные тесты](docs/load-test.md) · [План проекта](PLAN.md)
+
 ## Что умеет
 
 **Подключения**
+
+На совместимых версиях Xray панель может добавлять пользователей без разрыва текущих соединений. При отключении доступа или изменении подключения ядро может перезапуститься.
+
 - Xray: VLESS и Trojan с Reality (XHTTP, TCP/Vision, gRPC), VMess (WS, TCP), Shadowsocks-2022.
 - Hysteria2 со своим ядром: обфускация Salamander, port hopping через отдельную таблицу nftables, сертификат домена или самоподписанный с закреплением.
 - sing-box поддерживает TUIC, AnyTLS, ShadowTLS и VLESS + Reality. Отдельный VLESS на sing-box можно оставить для старых клиентов на том же 443 с другим SNI.

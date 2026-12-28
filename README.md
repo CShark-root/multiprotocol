@@ -1,14 +1,23 @@
-# MultiProtocol
+<h1 align="center"><img src="web/src/logo.svg" width="46" alt=""> MultiProtocol</h1>
 
-[Русское руководство](README.ru.md) · [Releases](https://github.com/CShark-root/multiprotocol/releases) · [License](LICENSE)
+<p align="center">
+  A self-hosted VPN panel for <strong>Xray, Hysteria 2 and sing-box</strong> across one or more Linux servers.
+</p>
 
-MultiProtocol is a self-hosted VPN panel for **Xray, Hysteria 2 and sing-box**. Manage users, traffic limits and routing on one Linux server or across several VPSs.
+<p align="center">
+  <strong><a href="#install">Install</a></strong> ·
+  <a href="#inside-the-panel">Features</a> ·
+  <a href="docs/migration.md">Migration</a> ·
+  <a href="https://github.com/CShark-root/multiprotocol/releases/latest">Latest release</a> ·
+  <a href="README.ru.md">По-русски</a>
+</p>
 
-Give each person one subscription link. When you add a server or change a port, they can refresh the subscription in their app. WireGuard devices get a separate QR code or configuration file.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/dashboard-dark-en.png">
+  <img src="docs/dashboard-en.png" width="100%" alt="MultiProtocol dashboard with sample server load, monthly traffic, active users and core status.">
+</picture>
 
-![MultiProtocol dashboard with sample user counts, server load, daily traffic and core status](docs/dashboard-en.png)
-
-[Install](#install) · [Connect a device](#connect-your-first-device) · [Manage servers](#day-to-day-use) · [Move to another VPS](docs/migration.md)
+Give each person one subscription link. When you add a server or change a port, they can refresh the subscription in their app without signing in to the panel. WireGuard devices get a separate configuration file or QR code.
 
 ## Install
 
@@ -30,6 +39,19 @@ If you lose the address, run this on the server. It also shows the setup code wh
 ```bash
 sudo -u panel panel show-url -data-dir /var/lib/panel
 ```
+
+## Inside the panel
+
+| Users | Local DNS |
+| --- | --- |
+| <picture>  <source media="(prefers-color-scheme: dark)" srcset="docs/users-dark-en.png">  <img src="docs/users-en.png" width="100%" alt="User quotas and live transfer rates"></picture> | <picture>  <source media="(prefers-color-scheme: dark)" srcset="docs/dns-dark-en.png">  <img src="docs/dns-en.png" width="100%" alt="Resolver selection and cache settings"></picture> |
+| See who is online, how much data each user has left and whose access expires soon. | Query multiple resolvers in parallel, cache replies and set exceptions for ad and threat filters. |
+
+- **Devices.** Get a Telegram alert when a client reports a new device ID. The optional device limit warns you without blocking access.
+- **Routing.** Send selected sites through WARP or another server. Use the simulator to check which rule matches a domain.
+- **Domains.** Use [Cloudflare](#cloudflare-dns-and-https) for IPv4 updates and certificate renewal. [Split-XHTTP](#split-xhttp) lets uploads and downloads take different paths.
+
+[Connect a device](#connect-your-first-device) · [Update](#update) · [Back up and restore](#back-up-and-restore) · [Troubleshooting](#troubleshooting)
 
 ## Connect your first device
 
@@ -56,7 +78,7 @@ The panel also supports VMess, Shadowsocks 2022 and VLESS with REALITY on sing-b
 - Add a server from the **Servers** page using the generated join command. Keep the join code private.
 - Enable two-factor authentication, configure Telegram alerts and schedule encrypted backups.
 
-Changing the list of active users can restart Xray and interrupt existing connections. A client may need to reconnect. Editing a user's note alone does not restart the core.
+On supported Xray versions, the panel can add users without interrupting existing connections. Removing access or changing an inbound can still restart the core. Editing a user's note alone does not restart it.
 
 ### Cloudflare DNS and HTTPS
 
