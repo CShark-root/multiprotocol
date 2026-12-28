@@ -66,6 +66,7 @@ type server struct {
 	onlineCache  *onlineCache
 	nodeLimiter  *rateLimiter
 	dnsLimiter   *rateLimiter
+	tokenLimiter *rateLimiter
 	dnsTests     dnsSessions
 	restoring    atomic.Bool
 }
@@ -80,6 +81,7 @@ func New(d Deps) http.Handler {
 	s := &server{Deps: d, prefix: "/" + d.BasePath, loginLimiter: newRateLimiter(10, time.Minute), onlineCache: &onlineCache{}, nodeLimiter: newRateLimiter(30, time.Minute)}
 
 	s.dnsLimiter = newRateLimiter(12, time.Minute)
+	s.tokenLimiter = newRateLimiter(120, time.Minute)
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
 	r.Use(s.securityHeaders)
@@ -102,9 +104,12 @@ func New(d Deps) http.Handler {
 			r.With(s.limitLogin).Post("/auth/migrate", s.migrate)
 			r.With(s.limitLogin).Post("/auth/login", s.login)
 			r.Post("/auth/logout", s.logout)
+			r.Route("/v1", s.tokenRoutes)
 
 			r.Group(func(r chi.Router) {
 				r.Use(s.requireAdmin)
+				s.registerAccess(r)
+				s.integrationRoutes(r)
 				r.Get("/system", s.system)
 				r.Get("/system/history", s.serverHistory)
 				r.Post("/system/restart-cores", s.restartCores)

@@ -64,6 +64,9 @@ func wireGuardInbound(ib store.Inbound, users []store.User) (map[string]any, err
 
 // WireGuardProfile renders a native client file, never a proxy share URI.
 func WireGuardProfile(ib store.Inbound, u store.User, endpoint string) (string, error) {
+	if !u.CanAccess(ib.ID) {
+		return "", errors.New("WireGuard peer has no access to this inbound")
+	}
 	if ib.Protocol != "wireguard" || !ib.Enabled || endpoint == "" || strings.ContainsAny(endpoint, "\r\n\x00") {
 		return "", errors.New("invalid WireGuard endpoint")
 	}

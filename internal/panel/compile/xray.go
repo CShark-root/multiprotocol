@@ -40,6 +40,25 @@ var privateCIDRs = []string{
 // xrayProtocols are the inbound protocols served by Xray.
 var xrayProtocols = map[string]bool{"wireguard": true, "vless": true, "trojan": true, "vmess": true, "shadowsocks": true, "masque": true, "masque-h2": true}
 
+// inboundUsers filters credentials, not just subscription links. Keep the
+// input slice intact: the same users can have different rights on each port.
+func inboundUsers(users []store.User, id int64) []store.User {
+	for i, u := range users {
+		if u.CanAccess(id) {
+			continue
+		}
+		out := make([]store.User, i, len(users)-1)
+		copy(out, users[:i])
+		for _, other := range users[i+1:] {
+			if other.CanAccess(id) {
+				out = append(out, other)
+			}
+		}
+		return out
+	}
+	return users
+}
+
 // Xray builds the Xray config for the enabled inbounds and active users.
 // It returns nil when there is nothing to serve, meaning "stop the core".
 // With WARP in use Xray also carries the loopback bridge other cores reach
@@ -48,6 +67,11 @@ func Xray(inbounds []store.Inbound, users []store.User, apiAddr string, rt Routi
 	var ins []any
 	for _, ib := range inbounds {
 		if ib.Enabled && xrayProtocols[ib.Protocol] {
+			users := inboundUsers(users, ib.ID)
+			// Never turn a multi-user Shadowsocks listener into a shared-key one.
+			if ib.Protocol == "shadowsocks" && len(users) == 0 {
+				continue
+			}
 			if ib.Protocol == "wireguard" {
 				if len(users) == 0 {
 					continue

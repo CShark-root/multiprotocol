@@ -30,7 +30,11 @@ func SingBox(inbounds []store.Inbound, users []store.User, rt Routing) ([]byte, 
 					return nil, err
 				}
 			}
-			ins = append(ins, singboxInbounds(ib, users)...)
+			allowed := inboundUsers(users, ib.ID)
+			if len(allowed) == 0 && ib.Protocol == "shadowtls" {
+				continue
+			}
+			ins = append(ins, singboxInbounds(ib, allowed)...)
 		}
 	}
 	if len(ins) == 0 {

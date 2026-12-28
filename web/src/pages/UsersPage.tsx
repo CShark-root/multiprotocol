@@ -1,7 +1,7 @@
 import { useMemo, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Ban, CalendarPlus, ChevronLeft, ChevronRight, CircleCheck, Clock, Gauge, Pencil, Plus, Power, QrCode, RotateCcw, Search, Trash2, UserPlus } from 'lucide-react'
+import { UsersRound, Ban, CalendarPlus, ChevronLeft, ChevronRight, CircleCheck, Clock, Gauge, Pencil, Plus, Power, QrCode, RotateCcw, Search, Trash2, UserPlus } from 'lucide-react'
 import { ApiError, api, type OnlineEntry, type QuotaAction, type ResetPeriod, type User, type UserInput, type UserStatus } from '@/lib/api'
 import { GiB, cn, formatBitrate, formatBytes, formatDate, fromDateInput, toDateInput } from '@/lib/utils'
 import { Badge, Button, Card, Dialog, EmptyState, Field, Input, PageHeader, RowMenu, Select, Switch, Tabs, UsageRing } from '@/components/ui'
@@ -12,6 +12,9 @@ import { MinuteTrafficChart } from '@/components/MinuteTrafficChart'
 import { canSelect, minuteRefresh } from '@/lib/minuteChart'
 import { useKindLabel } from './InboundsPage'
 import type { SubscriptionPreviewRow } from '@/lib/api'
+import { AccessFields, AccessGroups, BatchNames, BatchResult } from './AccessGroups'
+import { access, type CreatedUser } from '@/lib/access'
+import { batchNames, initialNaming, nameIssue } from '@/lib/batch'
 
 const statusTone: Record<UserStatus, 'success' | 'muted' | 'warning' | 'danger'> = {
   active: 'success',
@@ -30,6 +33,9 @@ export function UsersPage() {
   const online = useQuery({ queryKey: ['online'], queryFn: api.online, refetchInterval: 5_000 })
   const onlineBy = useMemo(() => new Map((online.isError ? [] : online.data?.entries ?? []).map((o) => [o.userId, o])), [online.data, online.isError])
   const unknownOnline = !online.isSuccess || online.data.partial
+  const groups = useQuery({ queryKey: ['access-groups'], queryFn: access.groups })
+  const [manageGroups, setManageGroups] = useState(false)
+  const [groupFilter, setGroupFilter] = useState('')
   const [query, setQuery] = useState('')
   const [requestedPage, setPage] = useState(0)
   const search = useSearch({ strict: false }) as { user?: number; status?: string }
@@ -41,7 +47,10 @@ export function UsersPage() {
   const [deleting, setDeleting] = useState<User | null>(null)
   const [connecting, setConnecting] = useState<User | null>(null)
 
-  const invalidate = () => qc.invalidateQueries({ queryKey: ['users'] })
+  const invalidate = () => {
+    void qc.invalidateQueries({ queryKey: ['users'] })
+    void qc.invalidateQueries({ queryKey: ['access-groups'] })
+  }
   const toggle = useMutation({
     mutationFn: (u: User) => api.users.setEnabled(u.id, !u.enabled),
     onSuccess: invalidate,
@@ -54,13 +63,16 @@ export function UsersPage() {
     },
   })
 
+  const groupNames = useMemo(() => new Map(groups.data?.map(g => [g.id, g.name])), [groups.data])
+  const activeGroup = groupNames.has(Number(groupFilter)) || (groupFilter === 'none' && groupNames.size) ? groupFilter : ''
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
     return (users.data ?? []).filter((u) => {
+      if (activeGroup === 'none' ? u.groupIds?.length : activeGroup && !u.groupIds?.includes(Number(activeGroup))) return false
       if (status === 'online' ? !onlineBy.has(u.id) : status && u.status !== status) return false
       return !q || u.name.toLowerCase().includes(q) || u.note.toLowerCase().includes(q)
     })
-  }, [users.data, query, status, onlineBy])
+  }, [users.data, query, status, onlineBy, activeGroup])
 
   const pageSize = 20
   const pages = Math.max(1, Math.ceil(filtered.length / pageSize))
@@ -82,7 +94,18 @@ export function UsersPage() {
 
   return (
     <>
-      <PageHeader title={t('users.title')} subtitle={t('users.subtitle')} actions={users.data?.length ? addButton : undefined} />
+      <PageHeader title={t('users.title')} subtitle={t('users.subtitle')} actions={
+        <div className="flex flex-wrap gap-2">
+          <Button variant="secondary" disabled={!groups.isSuccess || !users.isSuccess} onClick={() => setManageGroups(true)}>
+            <UsersRound className="size-4" />{t('accessGroups.title')}
+          </Button>
+          {!!users.data?.length && addButton}
+        </div>
+      } />
+      {groups.isError && <p role="alert" className="mb-3 text-sm text-destructive">
+        {t('accessGroups.unavailable')} <Button size="sm" variant="secondary" onClick={() => groups.refetch()}>{t('common.retry')}</Button>
+      </p>}
+      {manageGroups && <AccessGroups users={users.data ?? []} groups={groups.data ?? []} onClose={() => setManageGroups(false)} />}
 
       {search.user && users.isSuccess && !users.isFetching && !details && (
         <div role="status" className="mb-3 flex flex-wrap items-center gap-2 text-sm">
@@ -118,10 +141,16 @@ export function UsersPage() {
         ) : (
           <>
             <div className="flex flex-wrap items-center justify-between gap-3 border-b p-4">
-              <div className="relative w-full max-w-sm">
+              <div className="relative min-w-0 flex-1 basis-52 max-w-sm">
                 <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-                <Input value={query} onChange={(e) => (setQuery(e.target.value), setPage(0))} placeholder={t('users.search')} className="pl-9" />
+                <Input aria-label={t('users.search')} value={query} onChange={(e) => (setQuery(e.target.value), setPage(0))} placeholder={t('users.search')} className="pl-9" />
               </div>
+              {!!groups.data?.length && <Select className="max-w-full sm:w-56" aria-label={t('accessGroups.title')} value={activeGroup}
+                onChange={e => { setGroupFilter(e.target.value); setPage(0) }}>
+                <option value="">{t('accessGroups.allUsers')}</option>
+                <option value="none">{t('accessGroups.ungrouped')}</option>
+                {groups.data.map(g => <option key={g.id} value={g.id}>{g.name}</option>)}
+              </Select>}
               {!waitingForOnline && !(status === 'online' && unknownOnline) && <span className="text-xs text-muted-foreground">{t('users.count', { count: filtered.length })}</span>}
             </div>
             {waitingForOnline ? (
@@ -161,6 +190,10 @@ export function UsersPage() {
                               <OnlineDot entry={onlineBy.get(u.id)} unknown={unknownOnline} />
                               {u.name}
                             </button>
+                            {!!u.groupIds?.length && <div className="max-w-60 truncate pl-4 text-xs text-muted-foreground"
+                              title={u.groupIds.map(id => groupNames.get(id) ?? '#' + id).join(', ')}>
+                              {groupNames.get(u.groupIds[0]) ?? '#' + u.groupIds[0]}{u.groupIds.length > 1 && ' +' + (u.groupIds.length - 1)}
+                            </div>}
                             {u.note && <div className="pl-4 text-xs text-muted-foreground">{u.note}</div>}
                           </td>
                           <td className="px-5 py-3">
@@ -238,7 +271,7 @@ export function UsersPage() {
         )}
       </Card>
 
-      {editing && <UserDialog user={editing === 'new' ? null : editing} onClose={() => setEditing(null)} onSaved={invalidate} />}
+      {editing && <UserDialog existing={users.data ?? []} user={editing === 'new' ? null : editing} onClose={() => setEditing(null)} onSaved={invalidate} />}
       {connecting && <ConnectDialog user={connecting} onClose={() => setConnecting(null)} />}
       {details && !editing && (
         <UserDetails
@@ -439,7 +472,7 @@ function ConnectDialog({ user, onClose }: { user: User; onClose: () => void }) {
   )
 }
 
-function UserDialog({ user, onClose, onSaved }: { user: User | null; onClose: () => void; onSaved: () => void }) {
+function UserDialog({ existing, user, onClose, onSaved }: { existing: User[]; user: User | null; onClose: () => void; onSaved: () => void }) {
   const { t } = useTranslation()
   const [name, setName] = useState(user?.name ?? '')
   const [note, setNote] = useState(user?.note ?? '')
@@ -456,20 +489,40 @@ function UserDialog({ user, onClose, onSaved }: { user: User | null; onClose: ()
   const [expire, setExpire] = useState(toDateInput(user?.expireAt ?? null))
   const [enabled, setEnabled] = useState(user?.enabled ?? true)
   const [amneziaKey, setAmneziaKey] = useState(user?.amneziaKey ?? '')
-  const [subHidden, setSubHidden] = useState<number[]>(user?.subHidden ?? [])
+  const [mode, setMode] = useState<'single' | 'batch'>('single')
+  const bulk = mode === 'batch'
+  const [naming, setNaming] = useState(initialNaming)
+  const names = useMemo(() => batchNames(naming), [naming])
+  const issue = useMemo(() => bulk && nameIssue(names, existing.map(u => u.name)), [bulk, names, existing])
+  const [policy, setPolicy] = useState({
+    groupIds: user?.groupIds ?? [],
+    deniedInboundIds: user?.deniedInboundIds ?? [],
+    subHidden: user?.subHidden ?? [],
+  })
+  const groups = useQuery({ queryKey: ['access-groups'], queryFn: access.groups })
+  const [created, setCreated] = useState<CreatedUser[] | null>(null)
+  const latest = user && existing.find(u => u.id === user.id)
+  const stale = !!user && (!latest || (['groupIds', 'deniedInboundIds', 'subHidden'] as const)
+    .some(field => (user[field] ?? []).join(',') !== (latest[field] ?? []).join(',')))
   const inbounds = useQuery({ queryKey: ['inbounds'], queryFn: api.inbounds.list })
-  const kindLabel = useKindLabel()
   const [errors, setErrors] = useState<Record<string, string>>({})
 
   const save = useMutation({
-    mutationFn: (input: UserInput) => (user ? api.users.update(user.id, input) : api.users.create(input)),
-    onSuccess: () => {
+    gcTime: 0,
+    mutationFn: async (input: UserInput) => {
+      if (bulk) return access.createUsers(names, input)
+      if (user) await api.users.update(user.id, input)
+      else await api.users.create(input)
+      return null
+    },
+    onSuccess: result => {
       onSaved()
-      onClose()
+      if (result) setCreated(result)
+      else onClose()
     },
     onError: (err) => {
-      if (err instanceof ApiError && err.status === 409) setErrors({ name: t('users.nameTaken') })
-      else if (err instanceof ApiError && err.field) setErrors({ [err.field]: err.message })
+      if (err instanceof ApiError && err.status === 409) setErrors({ form: t('users.nameTaken') })
+      else if (err instanceof ApiError) setErrors({ form: err.message })
       else setErrors({ form: t('common.error') })
     },
   })
@@ -477,22 +530,32 @@ function UserDialog({ user, onClose, onSaved }: { user: User | null; onClose: ()
   function submit(e: FormEvent) {
     e.preventDefault()
     setErrors({})
+    if (stale || issue || save.isPending || !groups.isSuccess || !inbounds.isSuccess) return
     const trafficLimit = Math.round(quotaGb * GiB)
     if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(quotaText) || !Number.isSafeInteger(trafficLimit) || (trafficLimit === 0 && /[1-9]/.test(quotaText))) {
       setErrors({ trafficLimit: t('users.invalidLimit') })
       return
     }
     const expireAt = user && expire === toDateInput(user.expireAt) ? user.expireAt : fromDateInput(expire)
-    save.mutate({ name, note, enabled, resetPeriod, trafficLimit, speedLimitMbps: Number(speedLimit), quotaAction: trafficLimit ? quotaAction : 'block', throttledSpeedMbps: Number(throttledSpeed), expireAt, amneziaKey, subHidden })
+    save.mutate({
+      name: bulk ? '' : name, note, enabled, resetPeriod, trafficLimit, speedLimitMbps: Number(speedLimit),
+      quotaAction: trafficLimit ? quotaAction : 'block', throttledSpeedMbps: Number(throttledSpeed),
+      expireAt, amneziaKey: bulk ? '' : amneziaKey, ...policy,
+    })
   }
+
+  if (created) return <BatchResult created={created} onClose={onClose} />
 
   return (
     <Dialog open busy={save.isPending} onClose={onClose} title={user ? t('users.editTitle', { name: user.name }) : t('users.createTitle')}>
       <form onSubmit={submit}>
         <fieldset disabled={save.isPending} className="min-w-0 space-y-4">
+          {!user && <Tabs tabs={['single', 'batch'] as const} value={mode} label={m => t('batch.' + m)}
+            onChange={m => { setMode(m); setErrors({}) }} />}
+          {bulk ? <BatchNames value={naming} change={setNaming} names={names} error={issue ? t('batch.' + issue.error, { name: issue.name }) : undefined} /> :
           <Field label={t('users.name')} hint={t('users.nameHint')} error={errors.name}>
             {(id) => <Input id={id} value={name} onChange={(e) => setName(e.target.value)} maxLength={64} autoFocus required />}
-          </Field>
+          </Field>}
           <Field label={t('users.note')} error={errors.note}>
             {(id) => <Input id={id} value={note} onChange={(e) => setNote(e.target.value)} placeholder={t('users.notePlaceholder')} maxLength={500} />}
           </Field>
@@ -549,31 +612,13 @@ function UserDialog({ user, onClose, onSaved }: { user: User | null; onClose: ()
               <Button type="button" size="sm" variant="secondary" disabled={inbounds.isFetching} onClick={() => inbounds.refetch()}>{t('common.retry')}</Button>
             </div>
           )}
-          {inbounds.data && inbounds.data.length > 0 && (
-            <div>
-              <div className="text-sm font-medium">{t('users.inSub')}</div>
-              <p className="mb-2 text-xs text-muted-foreground">{t('users.inSubHint')}</p>
-              <div className="divide-y rounded-xl border">
-                {inbounds.data.map((ib) => (
-                  <div key={ib.id} className="flex items-center justify-between gap-3 px-3.5 py-2.5">
-                    <div className="min-w-0">
-                      <div className="truncate text-sm">{ib.remark}</div>
-                      <div className="truncate text-xs text-muted-foreground">
-                        {kindLabel(ib.protocol, ib.transport)}
-                        {!ib.enabled && ` · ${t('users.inboundOff')}`}
-                      </div>
-                    </div>
-                    <Switch
-                      checked={!subHidden.includes(ib.id)}
-                      onChange={(on) => setSubHidden((h) => (on ? h.filter((x) => x !== ib.id) : [...h, ib.id]))}
-                      label={ib.remark}
-                    />
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-          <Field label={t('users.amneziaKey')} hint={t('users.amneziaKeyHint')} error={errors.amneziaKey}>
+          {groups.isError && <p role="alert" className="text-sm text-destructive">
+            {t('accessGroups.unavailable')} <Button size="sm" variant="secondary" onClick={() => groups.refetch()}>{t('common.retry')}</Button>
+          </p>}
+          {groups.isPending && <p role="status" className="text-sm">{t('accessGroups.title')} · {t('common.loading')}</p>}
+          {groups.data && inbounds.data && <AccessFields groups={groups.data} inbounds={inbounds.data}
+            previouslyGrouped={!!user?.groupIds?.length} value={policy} change={setPolicy} />}
+          {!bulk && <Field label={t('users.amneziaKey')} hint={t('users.amneziaKeyHint')} error={errors.amneziaKey}>
             {(id) => (
               <textarea
                 id={id}
@@ -585,7 +630,7 @@ function UserDialog({ user, onClose, onSaved }: { user: User | null; onClose: ()
                 className="w-full rounded-xl border border-input bg-card px-3.5 py-2.5 font-mono text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
               />
             )}
-          </Field>
+          </Field>}
           <div className="flex items-start justify-between gap-4 rounded-xl bg-muted/60 p-3.5">
             <div>
               <div className="text-sm font-medium">{t('users.enabled')}</div>
@@ -593,13 +638,14 @@ function UserDialog({ user, onClose, onSaved }: { user: User | null; onClose: ()
             </div>
             <Switch checked={enabled} onChange={setEnabled} label={t('users.enabled')} />
           </div>
-          {errors.form && <p className="text-sm text-destructive">{errors.form}</p>}
+          {stale && <p role="alert" className="text-sm text-destructive">{t('accessGroups.changed')}</p>}
+          {errors.form && <p role="alert" className="text-sm text-destructive wrap-anywhere">{errors.form}</p>}
           <div className="flex justify-end gap-2 pt-2">
             <Button type="button" variant="secondary" onClick={onClose}>
               {t('common.cancel')}
             </Button>
-            <Button type="submit" disabled={save.isPending || (!user && !inbounds.data)}>
-              {t('common.save')}
+            <Button type="submit" disabled={save.isPending || stale || !!issue || !groups.isSuccess || !inbounds.isSuccess}>
+              {bulk ? t('batch.create', { count: names.length }) : t('common.save')}
             </Button>
           </div>
         </fieldset>

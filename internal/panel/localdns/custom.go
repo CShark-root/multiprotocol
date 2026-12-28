@@ -28,7 +28,7 @@ type ListStatus struct {
 var publicClient = &http.Client{
 	Timeout:       45 * time.Second,
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	Transport:     &http.Transport{DialContext: dialPublic, DisableKeepAlives: true, MaxResponseHeaderBytes: 32768},
+	Transport:     &http.Transport{DialContext: DialPublicHTTPS, DisableKeepAlives: true, MaxResponseHeaderBytes: 32768},
 }
 
 var specialRanges = []netip.Prefix{
@@ -50,7 +50,10 @@ func publicIP(ip netip.Addr) bool {
 	}
 	return true
 }
-func dialPublic(ctx context.Context, network, addr string) (net.Conn, error) {
+
+// DialPublicHTTPS connects directly to a vetted public IPv4 address, never
+// resolving the name a second time. HTTPS callers must also disable redirects.
+func DialPublicHTTPS(ctx context.Context, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil || port != "443" {
 		return nil, errors.New("HTTPS required")

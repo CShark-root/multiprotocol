@@ -49,24 +49,26 @@ var ResetPeriods = []string{"none", "day", "week", "month"}
 var userNameRe = regexp.MustCompile(`^[\p{L}\p{N}_.-]{1,64}$`)
 
 type UserInput struct {
-	KeepEnabled        bool
-	Name               string
-	Note               string
-	Enabled            bool
-	TrafficLimit       int64
-	SpeedLimitMbps     int
-	QuotaAction        string
-	ThrottledSpeedMbps int
-	ResetPeriod        string
-	ExpireAt           *time.Time
-	AmneziaKey         string // vpn://... from the Amnezia app, or empty
-	SubHidden          []int64
+	GroupIDs, DeniedInboundIDs []int64
+	KeepEnabled                bool
+	Name                       string
+	Note                       string
+	Enabled                    bool
+	TrafficLimit               int64
+	SpeedLimitMbps             int
+	QuotaAction                string
+	ThrottledSpeedMbps         int
+	ResetPeriod                string
+	ExpireAt                   *time.Time
+	AmneziaKey                 string // vpn://... from the Amnezia app, or empty
+	SubHidden                  []int64
 }
 
 var amneziaKeyRe = regexp.MustCompile(`^vpn://[A-Za-z0-9_=+/-]+$`)
 
 func (in UserInput) normalize() (store.UserFields, error) {
 	f := store.UserFields{
+		GroupIDs: in.GroupIDs, DeniedInboundIDs: in.DeniedInboundIDs,
 		KeepEnabled:        in.KeepEnabled,
 		Name:               strings.TrimSpace(in.Name),
 		Note:               strings.TrimSpace(in.Note),
@@ -77,6 +79,12 @@ func (in UserInput) normalize() (store.UserFields, error) {
 		ThrottledSpeedMbps: in.ThrottledSpeedMbps,
 		ResetPeriod:        in.ResetPeriod,
 		AmneziaKey:         strings.Join(strings.Fields(in.AmneziaKey), ""),
+	}
+	if err := validateIDs("groupIds", in.GroupIDs, 100); err != nil {
+		return f, err
+	}
+	if err := validateIDs("deniedInboundIds", in.DeniedInboundIDs, 500); err != nil {
+		return f, err
 	}
 	// An AmneziaWG config made by the panel keeps its lines.
 	if conf := strings.TrimSpace(strings.ReplaceAll(in.AmneziaKey, "\r\n", "\n")); strings.HasPrefix(conf, "[Interface]") {

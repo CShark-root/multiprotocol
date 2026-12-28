@@ -279,6 +279,7 @@ func serve(args []string) int {
 	amneziaRO := amneziaClient(*dev)
 	run(func(ctx context.Context) { service.WatchAmnezia(ctx, amneziaRO, events) })
 	run(notifier.Run)
+	run(func(ctx context.Context) { service.RunWebhooks(ctx, st, log) })
 	billingSvc := service.NewBilling(st, events, log)
 	run(billingSvc.Run)
 	usersSvc := service.NewUsers(st, changed)

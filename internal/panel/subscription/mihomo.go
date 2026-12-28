@@ -32,7 +32,7 @@ func MihomoProfile(inbounds []store.Inbound, u store.User, host, client string, 
 	var names []string
 	seen := profileNames{groupProxy: true, groupAuto: true, "DIRECT": true, "REJECT": true, "GLOBAL": true, "PASS": true, "REJECT-DROP": true, "COMPATIBLE": true}
 	for _, ib := range inbounds {
-		if !ib.Enabled || !usable(ib) {
+		if !ib.Enabled || !u.InSubscription(ib.ID) || ExcludedByQuota(ib, u) || !usable(ib) {
 			continue
 		}
 		p := mihomoProxy(ib, u, host)

@@ -2,19 +2,20 @@ import { useEffect, useState, type FormEvent } from 'react'
 import { useLocation, useNavigate } from '@tanstack/react-router'
 import { useTranslation } from 'react-i18next'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Archive, Activity, Cpu, Check, Download, Globe, KeyRound, Monitor, RefreshCw, Send, ShieldCheck, ShieldOff } from 'lucide-react'
+import { Archive, Activity, Cpu, Check, Users, Network, Download, Globe, KeyRound, Monitor, RefreshCw, Send, ShieldCheck, ShieldOff } from 'lucide-react'
 import { ApiError, api, basePath, coreVersions, extras, type DomainForm, type DomainInfo, type PanelSettings, type SubSettings } from '@/lib/api'
 import { Badge, Button, Dialog, Field, Input, PageHeader, Select, Switch, Tabs, useSavedTab, Section } from '@/components/ui'
+import { Integrations } from '@/components/Integrations'
 import { RestoreBackup } from '@/components/RestoreBackup'
 import { CopyButton, QrImage } from '@/components/share'
 import { isNewer } from '@/lib/versions'
 
-const tabs = ['access', 'security', 'subscriptions', 'telegram', 'data', 'maintenance'] as const
+const tabs = ['access', 'security', 'subscriptions', 'integrations', 'data', 'maintenance'] as const
 type Tab = (typeof tabs)[number]
 
 export function SettingsPage() {
   const { t } = useTranslation()
-  const [tab, choose] = useSavedTab<Tab>('settings.tab', tabs)
+  const [tab, choose] = useSavedTab<Tab>('settings.tab', tabs, { telegram: 'integrations' })
   const hash = useLocation({ select: location => location.hash })
   const navigate = useNavigate()
   function chooseTab(next: Tab) {
@@ -33,7 +34,9 @@ export function SettingsPage() {
     <>
       <PageHeader title={t('settings.title')} subtitle={t('settings.subtitle')} actions={<Button variant="secondary" onClick={() => navigate({ to: '/welcome' })}>{t('welcome.title')}</Button>} />
       <div className="mx-auto max-w-3xl">
-        <Tabs tabs={tabs} value={tab} onChange={chooseTab} label={(v) => t(`settings.tab_${v}`)} />
+        <div className="[&>[role=tablist]]:grid [&>[role=tablist]]:grid-cols-2 sm:[&>[role=tablist]]:grid-cols-3 md:[&>[role=tablist]]:flex md:[&_[role=tab]]:px-2">
+          <Tabs tabs={tabs} value={tab} onChange={chooseTab} label={(v) => t(`settings.tab_${v}`)} />
+        </div>
         <div className="space-y-4">
           {tab === 'access' && (
             <>
@@ -49,7 +52,7 @@ export function SettingsPage() {
             </>
           )}
           {tab === 'subscriptions' && <SubscriptionCard />}
-          {tab === 'telegram' && <TelegramCard />}
+          {tab === 'integrations' && <><TelegramCard /><Integrations /></>}
           {tab === 'data' && (
             <>
               <BackupCard />
@@ -1051,9 +1054,6 @@ function TelegramCard() {
   const [form, setForm] = useState<{ chatId: number; chatName: string; events: string[]; dailyBackup: boolean; control: boolean; backupPassword: string } | null>(null)
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const d = q.data
-  useEffect(() => {
-    if (d && !form) setForm({ chatId: d.chatId, chatName: d.chatName, events: d.events, dailyBackup: d.dailyBackup, control: d.control, backupPassword: '' })
-  }, [d, form])
   const fail = (e: unknown) => setMsg({ ok: false, text: e instanceof ApiError ? e.message : t('common.error') })
   const save = useMutation({
     mutationFn: () => api.telegram.save({ token, ...form! }),
@@ -1083,17 +1083,58 @@ function TelegramCard() {
     onError: fail,
   })
   if (q.isError) return <Section icon={<Send className="size-4" />} title={t('telegram.title')}><Button variant="secondary" onClick={() => q.refetch()}>{t('common.retry')}</Button></Section>
-  if (!d || !form) return null
+  if (!d) return null
   const busy = save.isPending || find.isPending || test.isPending || backupNow.isPending
-  const dirty = !!token || !!form.backupPassword || form.chatId !== d.chatId || form.control !== d.control ||
-    form.dailyBackup !== d.dailyBackup || form.events.length !== d.events.length || form.events.some(e => !d.events.includes(e))
-  const ready = !busy && !dirty && d.hasToken && d.chatId !== 0
-  const toggle = (e: string) => setForm({ ...form, events: form.events.includes(e) ? form.events.filter((x) => x !== e) : [...form.events, e] })
+  const ready = d.hasToken && !!d.chatId
+  const feedback = msg && <p role="status" className={'text-sm break-words ' + (msg.ok ? 'text-success' : 'text-destructive')}>{msg.text}</p>
+  const status = (enabled: boolean) => t(enabled ? 'telegram.on' : 'telegram.off')
+  if (!form) return (
+    <Section icon={<Send />} title={t('telegram.title')} hint={ready ? undefined : t('telegram.hint')}>
+      <div className="space-y-3">
+        {ready && <>
+          <p className="break-all text-sm">{t('telegram.chat')} · <strong>{d.chatName || d.chatId}</strong></p>
+          <dl className="grid gap-2 text-sm sm:grid-cols-3">
+            {[
+              [t('telegram.notices'), `${d.events.length} / ${d.allEvents.length}`],
+              [t('telegram.control'), status(d.control)],
+              [t('telegram.daily'), status(d.dailyBackup)],
+            ].map(([label, value]) => (
+              <div key={label} className="flex justify-between gap-2 sm:block">
+                <dt className="text-muted-foreground">{label}</dt>
+                <dd className="font-medium">{value}</dd>
+              </div>
+            ))}
+          </dl>
+          {d.lastBackup && !d.lastBackup.startsWith('0001') && <p className="text-xs text-muted-foreground">
+            {t('telegram.lastBackup', { time: new Date(d.lastBackup).toLocaleString(i18n.language, { dateStyle: 'medium', timeStyle: 'short' }) })}
+          </p>}
+          {d.lastError && <p className="break-words text-xs text-destructive">{d.lastError}</p>}
+        </>}
+        {feedback}
+        <div className="flex flex-wrap gap-2">
+          <Button disabled={busy} onClick={() => {
+            setMsg(null)
+            setForm({ chatId: d.chatId, chatName: d.chatName, events: d.events, dailyBackup: d.dailyBackup, control: d.control, backupPassword: '' })
+          }}>{ready ? t('common.edit') : t('telegram.setup')}</Button>
+          {ready && <Button variant="secondary" disabled={busy} onClick={() => test.mutate()}>{t('telegram.test')}</Button>}
+          {ready && d.hasBackupPassword && <Button variant="ghost" disabled={busy} onClick={() => backupNow.mutate()}>{t('telegram.backupNow')}</Button>}
+        </div>
+      </div>
+    </Section>
+  )
 
+  const group = (event: string) => {
+    if (event.startsWith('user.')) return 'users'
+    if (event.startsWith('auth.')) return 'security'
+    if (/^(geo|hop|warp|cert)\./.test(event)) return 'network'
+    return 'server'
+  }
+  const categories = { server: Cpu, users: Users, network: Network, security: ShieldCheck } as const
+  const toggle = (e: string) => setForm({ ...form, events: form.events.includes(e) ? form.events.filter((x) => x !== e) : [...form.events, e] })
   return (
-    <Section icon={<Send className="h-4 w-4" />} title={t('telegram.title')} hint={t('telegram.hint')}>
+    <Section icon={<Send />} title={t('telegram.title')}>
       <div className="space-y-4" inert={busy} onChangeCapture={() => setMsg(null)}>
-        {!d.hasToken && (
+        {!ready && (
           <ol className="list-decimal space-y-1 rounded-xl bg-muted/60 p-3.5 pl-8 text-sm text-muted-foreground">
             <li>{t('telegram.step1')}</li>
             <li>{t('telegram.step2')}</li>
@@ -1108,63 +1149,70 @@ function TelegramCard() {
             {t('telegram.findChat')}
           </Button>
         </div>
-        <p className="text-sm">
+        <p className="break-words text-sm">
           {t('telegram.chat')}: {form.chatId ? <span className="font-medium">{form.chatName ? `${form.chatName} (${form.chatId})` : form.chatId}</span> : <span className="text-muted-foreground">{t('telegram.noChat')}</span>}
         </p>
 
-        <div>
-          <div className="text-sm font-medium">{t('telegram.events')}</div>
-          <div className="mt-2 grid gap-1.5 sm:grid-cols-2">
-            {d.allEvents.map((e) => (
-              <label key={e} className="flex items-center gap-2 text-sm">
-                <input type="checkbox" checked={form.events.includes(e)} onChange={() => toggle(e)} />
-                {t(`telegram.ev.${e.replace('.', '_')}`)}
-              </label>
-            ))}
+        <div className="border-t pt-4">
+          <div className="mb-3 flex items-center justify-between text-sm">
+            <h3 className="font-medium">{t('telegram.events')}</h3>
+            <span className="tabular-nums text-muted-foreground" aria-live="polite">{form.events.length} / {d.allEvents.length}</span>
+          </div>
+          <div className="grid items-start gap-x-6 gap-y-4 sm:grid-cols-2">
+            {Object.entries(categories).map(([key, Icon]) => {
+              const events = d.allEvents.filter(e => group(e) === key)
+              if (!events.length) return null
+              const all = events.every(e => form.events.includes(e))
+              const title = t(`telegram.${key}`)
+              return (
+                <fieldset key={key} className="min-w-0" aria-label={title}>
+                  <div className="mb-1 flex items-center justify-between gap-2 rounded-lg bg-muted/70 px-2.5 py-1">
+                    <span className="flex items-center gap-2 text-sm font-medium"><Icon className="size-4 shrink-0 text-primary" />{title}</span>
+                    <button type="button" className="shrink-0 rounded px-1 py-1 text-xs font-medium text-primary hover:underline"
+                      onClick={() => setForm({ ...form, events: all
+                        ? form.events.filter(e => !events.includes(e))
+                        : [...new Set([...form.events, ...events])] })}>
+                      {t(all ? 'telegram.clear' : 'telegram.selectAll')}
+                    </button>
+                  </div>
+                  {events.map(e => (
+                    <label key={e} className="flex cursor-pointer items-start gap-2.5 rounded-lg px-2.5 py-2 text-sm hover:bg-muted/50">
+                      <span className="relative mt-0.5 size-4 shrink-0">
+                        <input type="checkbox" className="peer block size-4 cursor-pointer appearance-none rounded-[5px] border border-muted-foreground/60 checked:border-primary checked:bg-primary focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 forced-colors:appearance-auto"
+                          checked={form.events.includes(e)} onChange={() => toggle(e)} />
+                        <Check aria-hidden className="pointer-events-none absolute inset-0 hidden size-4 p-0.5 text-primary-foreground peer-checked:block forced-colors:invisible" strokeWidth={3} />
+                      </span>
+                      <span>
+                        {t(`telegram.ev.${e.replace('.', '_')}`)}
+                        {e === 'user.device' && <span className="block text-xs text-muted-foreground">{t('telegram.deviceLimit')}</span>}
+                      </span>
+                    </label>
+                  ))}
+                </fieldset>
+              )
+            })}
           </div>
         </div>
-
-        <label className="flex items-start gap-2.5 rounded-xl bg-muted/60 p-3.5 text-sm">
-          <input type="checkbox" className="mt-1" checked={form.control} onChange={(e) => setForm({ ...form, control: e.target.checked })} />
-          <span>
-            {t('telegram.control')}
-            <span className="block text-xs text-muted-foreground">{t('telegram.controlHint')}</span>
-          </span>
-        </label>
-
-        <div className="rounded-xl bg-muted/60 p-3.5">
-          <label className="flex items-start gap-2.5 text-sm">
-            <input type="checkbox" className="mt-1" checked={form.dailyBackup} onChange={(e) => setForm({ ...form, dailyBackup: e.target.checked })} />
-            <span>
-              {t('telegram.dailyBackup')}
-              <span className="block text-xs text-muted-foreground">{t('telegram.dailyBackupHint')}</span>
-            </span>
-          </label>
-            <div className="mt-3">
-              <Field label={t('telegram.backupPassword')} hint={d.hasBackupPassword ? t('telegram.backupPasswordSaved') : t('telegram.backupPasswordHint')}>
-                {(id) => <Input id={id} type="password" autoComplete="new-password" value={form.backupPassword} onChange={(e) => setForm({ ...form, backupPassword: e.target.value })} />}
-              </Field>
+        {(['control', 'dailyBackup'] as const).map(key => (
+          <div key={key} className="flex items-start justify-between gap-4 border-t pt-4">
+            <div className="text-sm">
+              <p className="font-medium">{t(`telegram.${key}`)}</p>
+              <p className="mt-1 text-xs text-muted-foreground">{t(`telegram.${key}Hint`)}</p>
             </div>
-          {d.lastBackup && !d.lastBackup.startsWith('0001') && (
-            <p className="mt-2 text-xs text-muted-foreground">
-              {t('telegram.lastBackup', { time: new Date(d.lastBackup).toLocaleString(i18n.language, { dateStyle: 'medium', timeStyle: 'short' }) })}
-            </p>
-          )}
-          {d.lastError && <p className="mt-1 text-xs text-destructive">{d.lastError}</p>}
-        </div>
-
-        {dirty && <p className="text-sm text-muted-foreground">{t('telegram.saveFirst')}</p>}
-        {msg && <p className={'text-sm ' + (msg.ok ? 'text-success' : 'text-destructive')}>{msg.text}</p>}
+            <Switch label={t(`telegram.${key}`)} checked={form[key]} onChange={value => setForm({ ...form, [key]: value })} />
+          </div>
+        ))}
+        <Field label={t('telegram.backupPassword')} hint={d.hasBackupPassword ? t('telegram.backupPasswordSaved') : t('telegram.backupPasswordHint')}>
+          {(id) => <Input id={id} type="password" autoComplete="new-password" value={form.backupPassword} onChange={(e) => setForm({ ...form, backupPassword: e.target.value })} />}
+        </Field>
+        {feedback}
         <div className="flex flex-wrap gap-2">
-          <Button disabled={busy} onClick={() => save.mutate()}>
-            {t('common.save')}
-          </Button>
-          <Button variant="secondary" disabled={!ready} onClick={() => test.mutate()}>
-            {t('telegram.test')}
-          </Button>
-          <Button variant="ghost" disabled={!ready || !d.hasBackupPassword} onClick={() => backupNow.mutate()}>
-            {t('telegram.backupNow')}
-          </Button>
+          <Button disabled={busy} onClick={() => save.mutate()}>{t('common.save')}</Button>
+          <Button variant="secondary" disabled={busy} onClick={() => {
+            setToken('')
+            setForm(null)
+            setMsg(null)
+          }}>{t('common.cancel')}</Button>
         </div>
       </div>
     </Section>

@@ -24,7 +24,7 @@ export function onUnauthorized(fn: () => void) {
   unauthorizedHandler = fn
 }
 
-async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+export async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const res = await fetch(basePath + 'api/' + path, {
     method,
     signal,
@@ -76,6 +76,8 @@ export type User = {
   subToken: string
   amneziaKey: string
   subHidden: number[]
+  groupIds?: number[]
+  deniedInboundIds?: number[]
   createdAt: string
   updatedAt: string
 }
@@ -92,6 +94,8 @@ export type UserInput = {
   expireAt: string | null
   amneziaKey: string
   subHidden: number[]
+  groupIds?: number[]
+  deniedInboundIds?: number[]
 }
 
 export type OnlineEntry = { userId: number; ips: string[]; connections: number; upBps: number; downBps: number }

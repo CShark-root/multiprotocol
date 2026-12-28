@@ -16,14 +16,16 @@ import (
 func TestAuthEndpointAndUserRemoval(t *testing.T) {
 	a := New(filepath.Join(t.TempDir(), "missing-hysteria"), t.TempDir(), slog.Default())
 	defer a.Stop()
-	state, _ := json.Marshal(State{Users: map[string]string{"pw-1": "u1", "pw-2": "u2"}})
-	if err := a.Apply(context.Background(), state); err != nil {
+	if err := a.startAuthLocked(); err != nil {
 		t.Fatal(err)
 	}
+	st := State{Users: map[string]string{"pw-1": "u1", "pw-2": "u2"}, Instances: []Instance{{Tag: "in-1"}, {Tag: "in-2", AdditionalUsers: map[string]string{"pw-3": "u3"}}}}
+	a.setUsers(st)
+	tag := "in-1"
 
 	check := func(password string) (bool, string) {
 		body, _ := json.Marshal(map[string]any{"addr": "203.0.113.9:5000", "auth": password, "tx": 0})
-		resp, err := http.Post(a.authURL, "application/json", bytes.NewReader(body))
+		resp, err := http.Post(a.authURL+"/"+tag, "application/json", bytes.NewReader(body))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -42,7 +44,25 @@ func TestAuthEndpointAndUserRemoval(t *testing.T) {
 		t.Fatal("unknown password accepted")
 	}
 
-	if removed := a.setUsers(map[string]string{"pw-2": "u2"}); len(removed) != 1 || removed[0] != "u1" {
+	if ok, id := check("pw-3"); ok || id != "" {
+		t.Fatal("cross-inbound access")
+	}
+	tag = "in-2"
+	if ok, id := check("pw-3"); !ok || id != "u3" {
+		t.Fatal("scoped user denied")
+	}
+	tag = "unknown"
+	if ok, id := check("pw-2"); ok || id != "" {
+		t.Fatal("unknown instance allowed")
+	}
+	tag = "in-1"
+	st.Users = map[string]string{"pw-2": "u2", "pw-3": "u3"}
+	st.Instances[1].AdditionalUsers = map[string]string{"pw-1": "u1"}
+	kicks := a.setUsers(st)
+	if len(kicks["in-2"]) != 0 {
+		t.Fatal("unchanged access revoked on second port")
+	}
+	if removed := kicks[tag]; len(removed) != 1 || removed[0] != "u1" {
 		t.Fatalf("removed = %v, want [u1]", removed)
 	}
 	if ok, _ := check("pw-1"); ok {
@@ -61,8 +81,10 @@ func TestAuthEndpointAndUserRemoval(t *testing.T) {
 
 func TestRotationAndRetry(t *testing.T) {
 	a := New("", t.TempDir(), slog.Default())
-	a.setUsers(map[string]string{"old": "u1"})
-	removed := a.setUsers(map[string]string{"new": "u1"})
+	st := State{Instances: []Instance{{Tag: "in-1"}}, Users: map[string]string{"old": "u1"}}
+	a.setUsers(st)
+	st.Users = map[string]string{"new": "u1"}
+	removed := a.setUsers(st)["in-1"]
 	if len(removed) != 1 || removed[0] != "u1" {
 		t.Fatal(removed)
 	}

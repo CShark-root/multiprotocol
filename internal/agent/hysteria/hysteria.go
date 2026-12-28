@@ -37,7 +37,8 @@ type State struct {
 }
 
 type Instance struct {
-	Tag string `json:"tag"`
+	Tag             string            `json:"tag"`
+	AdditionalUsers map[string]string `json:"additionalUsers,omitempty"` // valid only for this instance
 	// Server is the Hysteria server config without tls file paths, auth and
 	// trafficStats; those are node-local details the adapter fills in.
 	Server  map[string]any `json:"server"`
@@ -56,8 +57,9 @@ type Adapter struct {
 	authURL    string // set once the auth server listens
 	authServer *http.Server
 
-	usersMu sync.RWMutex
-	users   map[string]string
+	usersMu    sync.RWMutex
+	users      map[string]string
+	additional map[string]map[string]string // by instance tag
 }
 
 type instance struct {
@@ -95,7 +97,7 @@ func (a *Adapter) Apply(ctx context.Context, cfg []byte) error {
 	if err := a.startAuthLocked(); err != nil {
 		return err
 	}
-	removed := a.setUsers(st.Users)
+	removed := a.setUsers(st)
 
 	var errs []error
 	for tag, in := range a.instances {
@@ -115,7 +117,7 @@ func (a *Adapter) Apply(ctx context.Context, cfg []byte) error {
 			in.pendingKick = nil
 			continue
 		}
-		if err := in.revoke(ctx, removed); err != nil {
+		if err := in.revoke(ctx, removed[tag]); err != nil {
 			errs = append(errs, fmt.Errorf("%s: revoke sessions: %w", tag, err))
 		}
 	}
@@ -174,7 +176,7 @@ func (a *Adapter) applyInstance(ctx context.Context, want Instance) error {
 		server[k] = v
 	}
 	server["tls"] = map[string]any{"cert": certPath, "key": keyPath}
-	server["auth"] = map[string]any{"type": "http", "http": map[string]any{"url": a.authURL}}
+	server["auth"] = map[string]any{"type": "http", "http": map[string]any{"url": a.authURL + "/" + want.Tag}}
 	server["trafficStats"] = map[string]any{"listen": in.statsAddr, "secret": in.secret}
 	cfg, err := json.MarshalIndent(server, "", "  ")
 	if err != nil {
@@ -194,7 +196,7 @@ func (a *Adapter) stopLocked() {
 		in.runner.Stop()
 		delete(a.instances, tag)
 	}
-	a.setUsers(nil)
+	a.setUsers(State{})
 	if a.authServer != nil {
 		a.authServer.Close()
 		a.authServer = nil
@@ -321,18 +323,29 @@ func parseVersion(out string) string {
 }
 
 // setUsers revokes sessions on both removal and credential rotation.
-func (a *Adapter) setUsers(users map[string]string) []string {
+func (a *Adapter) setUsers(st State) map[string][]string {
 	a.usersMu.Lock()
 	defer a.usersMu.Unlock()
-	var removed []string
-	seen := map[string]bool{}
-	for password, e := range a.users {
-		if users[password] != e && !seen[e] {
-			removed = append(removed, e)
-			seen[e] = true
+	additional := make(map[string]map[string]string, len(st.Instances))
+	removed := make(map[string][]string)
+	for _, next := range st.Instances {
+		additional[next.Tag] = next.AdditionalUsers
+		old, exists := a.additional[next.Tag]
+		if !exists {
+			continue
+		}
+		// A grant can move between shared and per-instance tables without
+		// changing this listener's effective permissions.
+		for _, table := range []map[string]string{a.users, old} {
+			for password, email := range table {
+				if st.Users[password] != email && next.AdditionalUsers[password] != email {
+					removed[next.Tag] = append(removed[next.Tag], email)
+				}
+			}
 		}
 	}
-	a.users = users
+	a.users = st.Users
+	a.additional = additional
 	return removed
 }
 
@@ -349,7 +362,7 @@ func (a *Adapter) startAuthLocked() error {
 	}
 	path := "/auth/" + randomHex(16)
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST "+path, a.handleAuth)
+	mux.HandleFunc("POST "+path+"/{tag}", a.handleAuth)
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, IdleTimeout: time.Minute}
 	a.authServer = srv
 	go srv.Serve(ln)
@@ -367,8 +380,15 @@ func (a *Adapter) handleAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.usersMu.RLock()
-	email, ok := a.users[req.Auth]
-	ok = ok && req.Auth != "" && email != ""
+	specific, known := a.additional[r.PathValue("tag")]
+	email := a.users[req.Auth]
+	if email == "" {
+		email = specific[req.Auth]
+	}
+	ok := known && req.Auth != "" && email != ""
+	if !ok {
+		email = ""
+	}
 	a.usersMu.RUnlock()
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"ok": ok, "id": email})

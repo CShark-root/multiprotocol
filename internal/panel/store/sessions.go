@@ -77,7 +77,8 @@ func (s *Store) DeleteOtherSessions(ctx context.Context, adminID int64, keepHash
 
 // Never revive browser sessions or replay old maintenance commands on restore.
 func (s *Store) ClearRestoredRuntime(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, "DELETE FROM sessions; DELETE FROM node_commands; UPDATE local_traffic_state SET generation=hex(randomblob(16)),receipt=''")
+	// A snapshot can predate revocation or a change of destination ownership.
+	_, err := s.db.ExecContext(ctx, "DELETE FROM sessions; DELETE FROM node_commands; DELETE FROM integration_tokens; DELETE FROM webhooks; UPDATE local_traffic_state SET generation=hex(randomblob(16)),receipt=''")
 	return err
 }
 

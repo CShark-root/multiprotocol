@@ -9,40 +9,43 @@ import (
 )
 
 type User struct {
-	ID                 int64
-	Name               string
-	Note               string
-	Enabled            bool
-	TrafficLimit       int64 // bytes, 0 = unlimited
-	TrafficUsed        int64
-	SpeedLimitMbps     int
-	QuotaAction        string
-	ThrottledSpeedMbps int
-	ResetPeriod        string
-	ExpireAt           *time.Time // nil = never
-	SubToken           string
-	UUID               string // VLESS credential
-	LastResetAt        time.Time
-	AmneziaKey         string
-	SubHidden          []int64 // inbounds left out of the subscription
-	CreatedAt          time.Time
-	UpdatedAt          time.Time
+	ID                         int64
+	Name                       string
+	Note                       string
+	Enabled                    bool
+	TrafficLimit               int64 // bytes, 0 = unlimited
+	TrafficUsed                int64
+	SpeedLimitMbps             int
+	QuotaAction                string
+	ThrottledSpeedMbps         int
+	ResetPeriod                string
+	ExpireAt                   *time.Time // nil = never
+	SubToken                   string
+	AllowedInboundIDs          []int64
+	UUID                       string // VLESS credential
+	LastResetAt                time.Time
+	AmneziaKey                 string
+	GroupIDs, DeniedInboundIDs []int64
+	SubHidden                  []int64 // inbounds left out of the subscription
+	CreatedAt                  time.Time
+	UpdatedAt                  time.Time
 }
 
 // UserFields are the admin-editable columns.
 type UserFields struct {
-	KeepEnabled        bool `json:"-"` // preserve the current value on update
-	Name               string
-	Note               string
-	Enabled            bool
-	TrafficLimit       int64
-	SpeedLimitMbps     int
-	QuotaAction        string
-	ThrottledSpeedMbps int
-	ResetPeriod        string
-	ExpireAt           *time.Time
-	AmneziaKey         string `json:"-"` // never include credentials in audit diffs
-	SubHidden          []int64
+	KeepEnabled                bool `json:"-"` // preserve the current value on update
+	Name                       string
+	Note                       string
+	Enabled                    bool
+	TrafficLimit               int64
+	SpeedLimitMbps             int
+	QuotaAction                string
+	ThrottledSpeedMbps         int
+	ResetPeriod                string
+	ExpireAt                   *time.Time
+	AmneziaKey                 string `json:"-"` // never include credentials in audit diffs
+	GroupIDs, DeniedInboundIDs []int64
+	SubHidden                  []int64
 }
 
 const userColumns = `id, name, note, enabled, traffic_limit, traffic_used, speed_limit_mbps,
@@ -73,20 +76,20 @@ func idList(ids []int64) string {
 }
 
 // InSubscription reports whether an inbound belongs in the user's
-// subscription. Direct links work for every inbound regardless.
+// subscription. Hiding an allowed inbound still permits direct links.
 func (u User) InSubscription(inboundID int64) bool {
-	return !slices.Contains(u.SubHidden, inboundID)
+	return u.CanAccess(inboundID) && !slices.Contains(u.SubHidden, inboundID)
 }
 
 func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+userColumns+` FROM users ORDER BY id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+accessColumns+` FROM users ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	users := []User{}
 	for rows.Next() {
-		u, err := scanUser(s, rows)
+		u, err := scanWithAccess(s, rows)
 		if err != nil {
 			return nil, err
 		}
@@ -96,17 +99,17 @@ func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
 }
 
 func (s *Store) GetUser(ctx context.Context, id int64) (User, error) {
-	u, err := scanUser(s, s.db.QueryRowContext(ctx, `SELECT `+userColumns+` FROM users WHERE id = ?`, id))
+	u, err := scanWithAccess(s, s.db.QueryRowContext(ctx, `SELECT `+accessColumns+` FROM users WHERE id = ?`, id))
 	return u, notFound(err)
 }
 
 func (s *Store) GetUserByName(ctx context.Context, name string) (User, error) {
-	u, err := scanUser(s, s.db.QueryRowContext(ctx, `SELECT `+userColumns+` FROM users WHERE name = ?`, name))
+	u, err := scanWithAccess(s, s.db.QueryRowContext(ctx, `SELECT `+accessColumns+` FROM users WHERE name = ?`, name))
 	return u, notFound(err)
 }
 
 func (s *Store) GetUserBySubToken(ctx context.Context, token string) (User, error) {
-	u, err := scanUser(s, s.db.QueryRowContext(ctx, `SELECT `+userColumns+` FROM users WHERE sub_token_hash = ?`, s.cipher.tokenHash(token)))
+	u, err := scanWithAccess(s, s.db.QueryRowContext(ctx, `SELECT `+accessColumns+` FROM users WHERE sub_token_hash = ?`, s.cipher.tokenHash(token)))
 	return u, notFound(err)
 }
 
@@ -225,7 +228,7 @@ func (s *Store) ExtendAccess(ctx context.Context, id int64, days int, now time.T
 	var u User
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		var err error
-		u, err = scanUser(s, tx.QueryRowContext(ctx, `SELECT `+userColumns+` FROM users WHERE id=?`, id))
+		u, err = scanWithAccess(s, tx.QueryRowContext(ctx, `SELECT `+accessColumns+` FROM users WHERE id=?`, id))
 		if err != nil || u.ExpireAt == nil {
 			return notFound(err)
 		}
@@ -338,6 +341,14 @@ func (s *Store) PruneTrafficDaily(ctx context.Context, before string) error {
 }
 
 func (s *Store) CreateUser(ctx context.Context, f UserFields, subToken, uuid string, now time.Time) (User, error) {
+	users, err := s.CreateUsers(ctx, []NewUser{{f, subToken, uuid}}, now)
+	if err != nil {
+		return User{}, err
+	}
+	return users[0], nil
+}
+
+func (s *Store) insertUser(ctx context.Context, tx *sql.Tx, f UserFields, subToken, uuid string, now time.Time) (User, error) {
 	encryptedToken, err := s.cipher.encrypt("user subscription token", subToken)
 	if err != nil {
 		return User{}, err
@@ -350,7 +361,7 @@ func (s *Store) CreateUser(ctx context.Context, f UserFields, subToken, uuid str
 	if err != nil {
 		return User{}, err
 	}
-	saved, err := scanUser(s, s.db.QueryRowContext(ctx, `INSERT INTO users
+	saved, err := scanUser(s, tx.QueryRowContext(ctx, `INSERT INTO users
 		(id, name, note, enabled, traffic_limit, speed_limit_mbps, quota_action, throttled_speed_mbps, reset_period, expire_at, sub_token, sub_token_hash, uuid, last_reset_at, created_at, updated_at, amnezia_key, sub_hidden)
 		VALUES ((SELECT max(highest, coalesce((SELECT max(id) FROM users), 0)) + 1 FROM deleted_ids WHERE entity='users'),
 			?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING `+userColumns,
@@ -364,8 +375,10 @@ func (s *Store) CreateUser(ctx context.Context, f UserFields, subToken, uuid str
 
 // Single-field Telegram actions must not overwrite edits made in the web UI.
 func (s *Store) SetUserEnabled(ctx context.Context, id int64, enabled bool, now time.Time) (User, error) {
-	u, err := scanUser(s, s.db.QueryRowContext(ctx, `UPDATE users SET enabled=?,updated_at=? WHERE id=? RETURNING `+userColumns, enabled, now.Unix(), id))
-	return u, notFound(err)
+	if _, err := s.db.ExecContext(ctx, "UPDATE users SET enabled=?,updated_at=? WHERE id=?", enabled, now.Unix(), id); err != nil {
+		return User{}, err
+	}
+	return s.GetUser(ctx, id)
 }
 
 func (s *Store) ToggleUser(ctx context.Context, id int64, now time.Time) (bool, error) {
@@ -380,11 +393,24 @@ func (s *Store) SetUserTrafficLimit(ctx context.Context, id, limit int64, now ti
 }
 
 func (s *Store) UpdateUser(ctx context.Context, id int64, f UserFields, now time.Time) (User, error) {
+	var saved User
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := s.updateUser(ctx, tx, id, f, now); err != nil {
+			return err
+		}
+		var err error
+		saved, err = s.setAccess(ctx, tx, id, f)
+		return err
+	})
+	return saved, err
+}
+
+func (s *Store) updateUser(ctx context.Context, tx *sql.Tx, id int64, f UserFields, now time.Time) (User, error) {
 	amneziaKey, err := s.cipher.encrypt("user Amnezia key", f.AmneziaKey)
 	if err != nil {
 		return User{}, err
 	}
-	saved, err := scanUser(s, s.db.QueryRowContext(ctx, `UPDATE users SET
+	saved, err := scanUser(s, tx.QueryRowContext(ctx, `UPDATE users SET
 		name = ?, note = ?, enabled = CASE WHEN ? THEN enabled ELSE ? END, traffic_limit = ?, speed_limit_mbps = ?, quota_action = ?, throttled_speed_mbps = ?,
 		reset_period = ?, expire_at = ?, amnezia_key = ?, sub_hidden = ?, updated_at = ?
 		WHERE id = ? RETURNING `+userColumns,
@@ -438,13 +464,14 @@ func (s *Store) DeleteNamedUser(ctx context.Context, id int64, expected string) 
 
 type scanner interface{ Scan(dest ...any) error }
 
-func scanUser(s *Store, row scanner) (User, error) {
+func scanUser(s *Store, row scanner, extra ...any) (User, error) {
 	var u User
 	var enabled, lastReset, created, updated int64
 	var expire sql.NullInt64
 	var hidden string
-	err := row.Scan(&u.ID, &u.Name, &u.Note, &enabled, &u.TrafficLimit, &u.TrafficUsed, &u.SpeedLimitMbps,
-		&u.QuotaAction, &u.ThrottledSpeedMbps, &u.ResetPeriod, &expire, &u.SubToken, &u.UUID, &lastReset, &created, &updated, &u.AmneziaKey, &hidden)
+	args := []any{&u.ID, &u.Name, &u.Note, &enabled, &u.TrafficLimit, &u.TrafficUsed, &u.SpeedLimitMbps,
+		&u.QuotaAction, &u.ThrottledSpeedMbps, &u.ResetPeriod, &expire, &u.SubToken, &u.UUID, &lastReset, &created, &updated, &u.AmneziaKey, &hidden}
+	err := row.Scan(append(args, extra...)...)
 	if err != nil {
 		return User{}, err
 	}

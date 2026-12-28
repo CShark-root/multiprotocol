@@ -15,6 +15,7 @@ import (
 // nil when there is nothing to serve.
 func Hysteria(inbounds []store.Inbound, users []store.User, rt Routing) ([]byte, error) {
 	st := hysteria.State{Users: map[string]string{}}
+	var ids []int64
 	acl, outbounds, resolver := hysteriaRouting(rt)
 	for _, ib := range inbounds {
 		if !ib.Enabled || ib.Protocol != "hysteria2" || ib.Settings.Hysteria == nil {
@@ -51,6 +52,7 @@ func Hysteria(inbounds []store.Inbound, users []store.User, rt Routing) ([]byte,
 			}
 			server["bandwidth"] = bw
 		}
+		ids = append(ids, ib.ID)
 		st.Instances = append(st.Instances, hysteria.Instance{
 			Tag:     "in-" + strconv.FormatInt(ib.ID, 10),
 			Server:  server,
@@ -62,7 +64,29 @@ func Hysteria(inbounds []store.Inbound, users []store.User, rt Routing) ([]byte,
 		return nil, nil
 	}
 	for _, u := range users {
-		st.Users[u.UUID] = Email(u.ID)
+		// Legacy agents know only the shared password table. A partially
+		// authorized credential must never go there, even during rolling upgrades.
+		common := true
+		for _, id := range ids {
+			if !u.CanAccess(id) {
+				common = false
+				break
+			}
+		}
+		if common {
+			st.Users[u.UUID] = Email(u.ID)
+			continue
+		}
+		for i, id := range ids {
+			if !u.CanAccess(id) {
+				continue
+			}
+			in := &st.Instances[i]
+			if in.AdditionalUsers == nil {
+				in.AdditionalUsers = make(map[string]string)
+			}
+			in.AdditionalUsers[u.UUID] = Email(u.ID)
+		}
 	}
 	return json.MarshalIndent(st, "", "  ")
 }

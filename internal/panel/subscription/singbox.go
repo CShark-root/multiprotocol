@@ -27,7 +27,7 @@ func SingBoxProfile(inbounds []store.Inbound, u store.User, host, client string,
 	var tags []string
 	used := profileNames{"direct": true, "auto": true, "proxy": true, "tun-in": true}
 	for _, ib := range inbounds {
-		if !ib.Enabled || !usable(ib) {
+		if !ib.Enabled || !u.InSubscription(ib.ID) || ExcludedByQuota(ib, u) || !usable(ib) {
 			continue
 		}
 		obs := singboxOutbounds(ib, u, host)

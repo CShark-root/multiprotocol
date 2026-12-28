@@ -186,7 +186,7 @@ func AnyTLSLink(ib store.Inbound, u store.User, host string) string {
 // Link returns the share link for an inbound, or "" when the protocol has
 // no common share-link format (ShadowTLS: use the sing-box subscription).
 func Link(ib store.Inbound, u store.User, host string) string {
-	if !usable(ib) {
+	if !u.CanAccess(ib.ID) || !usable(ib) {
 		return ""
 	}
 	s := ib.Settings
@@ -215,7 +215,7 @@ func Link(ib store.Inbound, u store.User, host string) string {
 func Links(inbounds []store.Inbound, u store.User, host string) []string {
 	var out []string
 	for _, ib := range inbounds {
-		if !ib.Enabled {
+		if !ib.Enabled || !u.InSubscription(ib.ID) || ExcludedByQuota(ib, u) {
 			continue
 		}
 		if l := Link(ib, u, host); l != "" {

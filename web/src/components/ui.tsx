@@ -225,10 +225,11 @@ export function EmptyState({ icon, title, text, action }: { icon: ReactNode; tit
 }
 
 // useSavedTab запоминает выбранную вкладку страницы в localStorage (если браузер разрешает).
-export function useSavedTab<T extends string>(key: string, tabs: readonly T[]): [T, (v: T) => void] {
+export function useSavedTab<T extends string>(key: string, tabs: readonly T[], aliases?: Partial<Record<string, T>>): [T, (v: T) => void] {
   const [tab, setTab] = useState<T>(() => {
     try {
-      const v = localStorage.getItem(key)
+      const saved = localStorage.getItem(key)
+      const v = saved && aliases?.[saved] || saved
       return tabs.includes(v as T) ? (v as T) : tabs[0]
     } catch {
       return tabs[0]

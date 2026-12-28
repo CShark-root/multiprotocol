@@ -88,6 +88,18 @@ The panel also supports VMess, Shadowsocks 2022 and VLESS with REALITY on sing-b
 
 On supported Xray versions, the panel can add users without interrupting existing connections. Removing access or changing an inbound can still restart the core. Editing a user's note alone does not restart it.
 
+### Access groups and batch creation
+
+In **Users → Access groups**, select the inbounds available to a group. A user's groups are combined, then individual denials are applied. A group with no inbounds grants nothing. **Removing the last group restores access to every inbound except individual denials**, including future inbounds. Existing users keep their current access on upgrade. Hiding an inbound in the subscription alone still allows a direct link. Separately managed Amnezia keys are outside these rules.
+
+Update remote agents along with the panel. An older Hysteria 2 agent may withhold access on all of its ports for users who are only allowed on some of them. Changes reach offline servers once they reconnect.
+
+Under **Users**, open the add user dialog and select batch creation. Generate numbered names or paste one per line, up to 200 at a time. Quotas, expiry, speed and groups apply to each account individually. A name conflict cancels the entire batch. The CSV export contains private subscription links.
+
+### API tokens and webhooks
+
+In **Settings → Integrations**, issue a scoped token or register an HTTPS receiver. Permissions cover the whole panel. Grant access to connection links only when the application needs to distribute credentials. After restoring a backup, recreate tokens and webhook registrations. See the [API and webhook guide](docs/integrations.md) for request examples, signature verification and delivery retries.
+
 ### Cloudflare DNS and HTTPS
 
 In **Settings → Panel access**, choose Cloudflare and enter a full hostname such as `vpn.example.org`, your Zone ID and a [Cloudflare API token](https://developers.cloudflare.com/fundamentals/api/get-started/create-token/). Limit the token to that zone with Zone Read and DNS Edit permissions.

@@ -51,6 +51,9 @@ func (s *server) userLinks(w http.ResponseWriter, r *http.Request) {
 	status := service.StatusOf(u, time.Now())
 	affected, decision := subscription.SingBox144Plan(inbounds, u, s.PublicHost, s.XrayVersion)
 	for _, ib := range inbounds {
+		if !u.CanAccess(ib.ID) {
+			continue
+		}
 		var link string
 		enabled := ib.Enabled && !subscription.ExcludedByQuota(ib, u)
 		if enabled {
