@@ -171,6 +171,7 @@ func serve(args []string) int {
 	}
 	domains := service.NewDomains(st, events, *dataDir, log)
 	var localAgent *agent.Agent
+	var localXray *xray.Adapter
 	var restartCores func() error
 	geoDir := filepath.Join(*dataDir, "geo")
 	if err := geo.Seed(geoDir, filepath.Dir(*xrayBin)); err != nil {
@@ -189,6 +190,7 @@ func serve(args []string) int {
 	}
 	if !*noAgent {
 		xr := xray.New(*xrayBin, filepath.Join(*dataDir, "xray"), geoDir, *xrayAPI, log)
+		localXray = xr
 		hy := hysteria.New(*hysteriaBin, filepath.Join(*dataDir, "hysteria"), log)
 		sb := singbox.New(*singboxBin, filepath.Join(*dataDir, "sing-box"), log)
 		localAgent = agent.New(xr, hy, sb, sniproxy.New(log))
@@ -286,38 +288,50 @@ func serve(args []string) int {
 	})
 	run(bot.Run)
 
+	xrayVersion := func(nodeID int64) string {
+		if nodeID != 0 {
+			return nodesSvc.XrayVersion(nodeID)
+		}
+		if localXray != nil {
+			return localXray.CachedVersion()
+		}
+		return ""
+	}
 	handler := api.New(api.Deps{
-		Stopping:   ctx.Done(),
-		RunTask:    run,
-		BasePath:   cfg.BasePath,
-		Auth:       authSvc,
-		Users:      usersSvc,
-		Inbounds:   inboundsSvc,
-		Domains:    domains,
-		Telegram:   notifier,
-		Amnezia:    amneziaRO,
-		Syncer:     syncer,
-		Events:     events,
-		Journal:    hub,
-		Store:      st,
-		Scanner:    service.NewScanner(),
-		Routing:    routingSvc,
-		Cores:      coreUpdater,
-		Nodes:      nodesSvc,
-		Billing:    billingSvc,
-		CertPin:    certPin(*dev, *dataDir, cfg),
-		Reboot:     rebootFunc(*dev),
-		Panel:      api.PanelConfig{DataDir: *dataDir, Current: stored, Restart: restart, WebRestore: !*dev && os.Getenv("INVOCATION_ID") != ""},
-		Agent:      localAgent,
-		Web:        web.Files(),
-		Logger:     log,
-		TLS:        !*dev,
-		PublicHost: cfg.PublicHost,
-		SubBaseURL: subBase,
-		SubOverLAN: lanSub,
+		XrayVersion: xrayVersion,
+		Stopping:    ctx.Done(),
+		RunTask:     run,
+		BasePath:    cfg.BasePath,
+		Auth:        authSvc,
+		Users:       usersSvc,
+		Inbounds:    inboundsSvc,
+		Domains:     domains,
+		Telegram:    notifier,
+		Amnezia:     amneziaRO,
+		Syncer:      syncer,
+		Events:      events,
+		Journal:     hub,
+		Store:       st,
+		Scanner:     service.NewScanner(),
+		Routing:     routingSvc,
+		Cores:       coreUpdater,
+		Nodes:       nodesSvc,
+		Billing:     billingSvc,
+		CertPin:     certPin(*dev, *dataDir, cfg),
+		Reboot:      rebootFunc(*dev),
+		Panel:       api.PanelConfig{DataDir: *dataDir, Current: stored, Restart: restart, WebRestore: !*dev && os.Getenv("INVOCATION_ID") != ""},
+		Agent:       localAgent,
+		Web:         web.Files(),
+		Logger:      log,
+		TLS:         !*dev,
+		PublicHost:  cfg.PublicHost,
+		SubBaseURL:  subBase,
+		SubOverLAN:  lanSub,
 	})
 	sub := api.NewSubscription(api.SubscriptionDeps{
-		SubPath: cfg.SubPath, Store: st, PublicHost: cfg.PublicHost, Decoy: cfg.Decoy,
+		XrayVersion: xrayVersion,
+		Events:      events,
+		SubPath:     cfg.SubPath, Store: st, PublicHost: cfg.PublicHost, Decoy: cfg.Decoy,
 	})
 	srv := &http.Server{
 		Handler:           stealth.Gate(cfg.Decoy, map[string]http.Handler{cfg.BasePath: handler, cfg.SubPath: sub}),

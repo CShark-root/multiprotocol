@@ -20,14 +20,17 @@ type Inbound struct {
 	NodeID    int64 // сервер: 0 — этот, иначе узел из nodes
 	// LocalOnly — слушать только 127.0.0.1 (порт делится через распределитель
 	// по SNI). Не хранится: выставляется при сборке конфига.
-	LocalOnly bool `json:"-"`
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	LocalOnly      bool `json:"-"`
+	SplitTLSBranch int  `json:"-"`
+	SplitReceiver  int  `json:"-"`
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
 }
 
 // InboundSettings is stored as JSON; only the fields for the inbound's
 // transport are set.
 type InboundSettings struct {
+	SplitHTTP     *TLSSettings         `json:"splitHTTP,omitempty"`
 	WireGuardSeed string               `json:"wireguardSeed,omitempty"`
 	Reality       *RealitySettings     `json:"reality,omitempty"`
 	XHTTP         *XHTTPSettings       `json:"xhttp,omitempty"`

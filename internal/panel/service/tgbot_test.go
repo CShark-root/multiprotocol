@@ -124,6 +124,12 @@ func TestBotScreens(t *testing.T) {
 	st.AddTraffic(ctx, map[int64]int64{u.ID: 9500 << 20, 0: 3 << 30}, time.Now())
 	b := NewBot(BotDeps{Notifier: NewNotifier(st, ev, t.TempDir(), "test.example", log), Users: users, Store: st,
 		Billing: NewBilling(st, ev, log), SubBase: "https://x/sub/", Log: log})
+	b.d.Inbounds, b.d.Routing = &Inbounds{}, &Routing{}
+	_, menu := b.mainScreen(ctx)
+	b.d.Inbounds, b.d.Routing = nil, nil
+	if menu[2][0].Text != "🔌 Подключения" || menu[2][1].Text != "🗺️ Маршруты" || menu[len(menu)-1][0].Text != "⚠️ Ошибки" {
+		t.Fatal("inconsistent main menu labels")
+	}
 
 	id := itoa64(u.ID)
 	for _, data := range []string{"m", "u:a:0", "u:on:0", "u:w:0", "u:off:0", "c:" + id, "l:" + id, "d:" + id,

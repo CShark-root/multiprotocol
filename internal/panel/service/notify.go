@@ -47,6 +47,7 @@ var notifyAlias = map[string]string{
 
 // NotifyEvents are the event types a bot can report, in display order.
 var NotifyEvents = []string{
+	EventUserDevice,
 	EventCoreDown, EventCoreUp, EventUserLimited, EventUserExpired, EventUserRestored,
 	EventLogin, EventLoginFailed, EventLoginThrottle, EventCertIssued, EventCertFailed,
 	EventGeoFailed, EventHopFailed, EventAmneziaDown, EventAmneziaUp, EventWarpRestarted,
@@ -281,14 +282,16 @@ func eventButtons(e store.Event) telegram.Keyboard {
 	nb := func(text, data string) telegram.Button { return btn(text, notifyPrefix+data) }
 	uid := strconv.FormatInt(e.UserID, 10)
 	switch e.Type {
+	case EventUserDevice:
+		return telegram.Keyboard{{nb("👤 Открыть пользователя", "c:"+uid)}}
 	case EventUserLimited, EventUserThrottled:
-		return telegram.Keyboard{{nb("↺ Сбросить трафик", "r:"+uid), nb("📦 Лимит", "l:"+uid)}, {nb("Открыть", "c:"+uid)}}
+		return telegram.Keyboard{{nb("↺ Сбросить трафик", "r:"+uid), nb("📦 Лимит", "l:"+uid)}, {nb("👤 Открыть", "c:"+uid)}}
 	case EventUserExpired:
-		return telegram.Keyboard{{nb("+30 дней", "x:"+uid+":30"), nb("+90 дней", "x:"+uid+":90")}, {nb("Открыть", "c:"+uid)}}
+		return telegram.Keyboard{{nb("+30 дней", "x:"+uid+":30"), nb("+90 дней", "x:"+uid+":90")}, {nb("👤 Открыть", "c:"+uid)}}
 	case EventCoreDown, EventCoresRollback:
-		return telegram.Keyboard{{nb("⚙️ Перезапустить ядра", "rc"), nb("🛠 Обслуживание", "mt")}, {nb("Ошибки", "err:all")}}
+		return telegram.Keyboard{{nb("⚙️ Перезапустить ядра", "rc"), nb("🛠 Обслуживание", "mt")}, {nb("⚠️ Ошибки", "err:all")}}
 	case EventWarpRestarted:
-		return telegram.Keyboard{{nb("🌐 Проверить WARP", "wc"), nb("Маршруты", "rt:0")}}
+		return telegram.Keyboard{{nb("🌐 Проверить WARP", "wc"), nb("🗺️ Маршруты", "rt:0")}}
 	case EventNodeDown, EventBillingDue:
 		return telegram.Keyboard{{nb("🌍 Серверы", "sv")}}
 	}
@@ -306,6 +309,12 @@ func str(d map[string]any, k string) string {
 func eventText(e store.Event, name string) string {
 	d := e.Data
 	switch e.Type {
+	case EventUserDevice:
+		text := "Новое устройство у пользователя " + name + " · " + str(d, "device")
+		if d["over"] == true {
+			text += "\nПревышен мягкий лимит устройств: " + str(d, "count") + " из " + str(d, "limit") + ". Доступ сохранён."
+		}
+		return text
 	case EventCoreDown:
 		return "⚠️ Ядро " + str(d, "core") + " остановилось: " + e.Message
 	case EventCoreUp:

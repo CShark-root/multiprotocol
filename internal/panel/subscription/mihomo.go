@@ -24,6 +24,10 @@ const (
 )
 
 func MihomoConfig(inbounds []store.Inbound, u store.User, host, client string) ([]byte, error) {
+	return MihomoProfile(inbounds, u, host, client, false)
+}
+
+func MihomoProfile(inbounds []store.Inbound, u store.User, host, client string, fakeIP bool) ([]byte, error) {
 	var proxies []any
 	var names []string
 	seen := profileNames{groupProxy: true, groupAuto: true, "DIRECT": true, "REJECT": true, "GLOBAL": true, "PASS": true, "REJECT-DROP": true, "COMPATIBLE": true}
@@ -68,6 +72,13 @@ func MihomoConfig(inbounds []store.Inbound, u store.User, host, client string) (
 		"proxies":      proxies,
 		"proxy-groups": groups,
 		"rules":        mihomoRules(client),
+	}
+	if fakeIP && client == routing.ClientAll {
+		cfg["dns"] = map[string]any{
+			"enable": true, "enhanced-mode": "fake-ip", "fake-ip-range": "198.18.0.1/16", "ipv6": false,
+			"proxy-server-nameserver": []string{"system"},
+			"nameserver":              []string{"https://1.1.1.1/dns-query#" + groupProxy},
+		}
 	}
 	return json.MarshalIndent(cfg, "", "  ")
 }

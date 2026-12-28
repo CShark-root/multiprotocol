@@ -14,8 +14,31 @@ import (
 	"panel/internal/nodeproto"
 
 	"panel/internal/nethelper"
+	"panel/internal/panel/compile"
+	"panel/internal/panel/geo"
 	"panel/internal/panel/store"
 )
+
+func TestLocalDNSRejectedConfig(t *testing.T) {
+	s := &Syncer{apiAddr: "127.0.0.1:32001"}
+	defer s.localDNS.Close()
+	rt := compile.DefaultRouting()
+	rt.DNS.Local = true
+	rt.DNS.Deny = []string{"blocked.test"}
+	// No certificate. Compilation must stop before applying any changes.
+	ibs := []store.Inbound{{ID: 1, Protocol: "masque", Enabled: true, Port: 443}}
+	if err := s.applyLocal(t.Context(), ibs, nil, rt); err == nil || s.DNSStats().Active {
+		t.Fatal("invalid configuration activated local DNS", err)
+	}
+	if _, err := s.localDNS.Configure(rt.DNS, geo.Site{}); err != nil {
+		t.Fatal(err)
+	}
+	rt.DNS.Deny = []string{"changed.test"}
+	if err := s.applyLocal(t.Context(), ibs, nil, rt); err == nil ||
+		s.InspectDNS("blocked.test") != "deny" || s.InspectDNS("changed.test") != "pass" {
+		t.Fatal("failed compilation changed active DNS rules", err)
+	}
+}
 
 type testHopSetter func(context.Context, []nethelper.Hop) error
 

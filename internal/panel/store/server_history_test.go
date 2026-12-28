@@ -14,7 +14,7 @@ func TestServerHistoryMigration(t *testing.T) {
 	must(t, err)
 	node, err := s.CreateNode(ctx, "edge", "edge.example", "token", time.Now())
 	must(t, err)
-	_, err = s.db.ExecContext(ctx, "DROP TRIGGER forget_server_history; DROP TABLE server_history; DELETE FROM schema_migrations WHERE version='0020_server_history'")
+	_, err = s.db.ExecContext(ctx, "DROP TRIGGER forget_server_history; DROP TABLE server_history; DELETE FROM schema_migrations WHERE version IN ('0020_server_history','0021_cpu_usage')")
 	must(t, err)
 	must(t, s.Close())
 	s, err = Open(ctx, file)
@@ -66,5 +66,24 @@ func TestServerHistoryAggregation(t *testing.T) {
 	must(t, err)
 	if len(rows) != 2 || rows[0].Start != base.Unix()+60 {
 		t.Fatalf("retention %+v", rows)
+	}
+}
+
+func TestServerHistoryCPUSeparateFromLoad(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(ctx, filepath.Join(t.TempDir(), "panel.db"))
+	must(t, err)
+	defer s.Close()
+	now := time.Now().Truncate(time.Minute)
+	load, cpu := 89.0, 18.0
+	for i, value := range []*float64{nil, &cpu} {
+		must(t, s.SaveServerSamples(ctx, now.Add(time.Duration(i)*time.Minute), []ServerSample{
+			{ServerMetrics: ServerMetrics{Load: &load, CPU: value}},
+		}))
+	}
+	rows, err := s.ServerHistory(ctx, 0, now.Unix(), now.Unix()+120, 60)
+	must(t, err)
+	if len(rows) != 2 || rows[0].CPU != nil || rows[1].CPU == nil || *rows[1].CPU != 18 || *rows[1].Load != 89 {
+		t.Fatal("CPU and load history mixed")
 	}
 }

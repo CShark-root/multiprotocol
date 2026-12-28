@@ -163,6 +163,8 @@ func dnsAvailable(d routing.DNSSettings, has func(string) bool) routing.DNSSetti
 // шло в WARP, идёт напрямую. Мост WARP там тоже не нужен.
 func (rt Routing) ForNode() Routing {
 	out := rt
+	out.DNS.Local = false
+	out.DNS.LocalPort = 0
 	out.Warp, out.Bridge, out.Alternate = nil, routing.Bridge{}, nil
 	if out.Final == routing.WARP {
 		out.Final = routing.Direct
@@ -228,10 +230,14 @@ func (rt Routing) ForServer(self, selfHost string, hostOf func(server string) st
 		return name
 	}
 	out.Final = resolve(out.Final)
-	out.Rules = make([]routing.Final, len(rt.Rules))
-	for i, r := range rt.Rules {
+	out.Rules = make([]routing.Final, 0, len(rt.Rules))
+	for _, r := range rt.Rules {
+		if self == routing.MainServer && r.AdsPreset && out.DNS.Local && out.DNS.AdsDNSOnly && len(rt.Sites["category-ads-all"].Domains) > 0 {
+			out.DNS.UseGeo = true
+			continue
+		}
 		r.Outbound = resolve(r.Outbound)
-		out.Rules[i] = r
+		out.Rules = append(out.Rules, r)
 	}
 	return out
 }

@@ -31,6 +31,7 @@ import {
 import { cn, formatBytes } from '@/lib/utils'
 import { RoutePreview } from '@/components/RoutePreview'
 import { DnsDiagnostics } from '@/components/DnsDiagnostics'
+import { BrowserDNS } from '@/components/BrowserDNS'
 import { ExitGroups, useExitLabel } from '@/components/ExitGroups'
 import { Badge, Button, Dialog, Field, Input, PageHeader, Select, Switch, Tabs, useSavedTab, Section } from '@/components/ui'
 
@@ -69,6 +70,7 @@ export function RoutingPage() {
   const routing = useQuery({ queryKey: ['routing'], queryFn: api.routing.get })
   const users = useQuery({ queryKey: ['users'], queryFn: api.users.list })
   const [draft, setDraft] = useState<RoutingSettings | null>(null)
+  const [dnsView, setDnsView] = useState<DNSView>('servers')
   const [hostsText, setHostsText] = useState<string | null>(null)
   const writing = useIsMutating({ mutationKey: ['routing-write'] }) > 0
   const [error, setError] = useState('')
@@ -95,10 +97,24 @@ export function RoutingPage() {
       qc.setQueryData(['routing'], data)
       setDraft(null)
       setHostsText(null)
+      qc.invalidateQueries({ queryKey: ['dns-stats'] })
       qc.invalidateQueries({ queryKey: ['routing', 'history'] })
       setError('')
     },
-    onError: (err) => setError(err instanceof ApiError ? err.message : t('common.error')),
+    onError: (err) => {
+      setError(err instanceof ApiError ? err.message : t('common.error'))
+      if (!(err instanceof ApiError) || !err.field) return
+      const [group, field] = err.field.split('.')
+      if (group === 'dns') {
+        choose('dns')
+        if (['extra', 'hosts', 'clientIp'].includes(field)) setDnsView('rules')
+        else if (['filter', 'threat', 'listURLs'].includes(field)) setDnsView('filters')
+        else setDnsView('servers')
+      } else if (group === 'rules' || group === 'geo') choose('rules')
+      else if (['outbounds', 'groups', 'warp'].includes(group)) choose('exits')
+      else if (group === 'client' || group === 'presets') choose('basic')
+      window.scrollTo(0, 0)
+    },
   })
 
   if (routing.isPending) return <p className="text-sm text-muted-foreground">{t('common.loading')}</p>
@@ -143,7 +159,7 @@ export function RoutingPage() {
               <ExitGroups s={s} edit={edit} />
             </>
           )}
-          {tab === 'dns' && <DnsCard s={s} edit={edit} raw={hostsText} setRaw={setHostsText} />}
+          {tab === 'dns' && <DnsCard s={s} edit={edit} selected={dnsView} setSelected={setDnsView} raw={hostsText} setRaw={setHostsText} />}
           {tab === 'history' && <HistoryCard dirty={dirty} onServer={(data) => {
             qc.setQueryData(['routing'], data)
             setDraft(null)
@@ -156,7 +172,7 @@ export function RoutingPage() {
       {(dirty || error) && (
         <div className="sticky bottom-4 z-20 mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border bg-card px-4 py-3 shadow-lg">
           <div className="text-sm">
-            {error ? <span className="text-destructive">{error}</span> : <span className="text-muted-foreground">{t('routing.unsaved')}</span>}
+            {error ? <span role="alert" className="wrap-anywhere text-destructive">{error}</span> : <span className="text-muted-foreground">{t('routing.unsaved')}</span>}
           </div>
           <div className="flex gap-2">
             <Button
@@ -252,7 +268,7 @@ function WarpCard({ s, edit, onServer, modeChanged }: CardProps & { onServer: (d
     >
       <div className="mb-3 flex flex-wrap items-center gap-2">
         {(['wireguard','masque'] as const).map((kind) => (
-          <Button key={kind} type="button" size="sm" variant={transport === kind ? 'primary' : 'secondary'} aria-pressed={transport === kind} disabled={reissuing || remove.isPending || setKey.isPending} onClick={() => {setSelected(kind); setConfirmDelete(false); register.reset()}}>
+          <Button key={kind} type="button" size="sm" variant={transport === kind ? 'primary' : 'secondary'} aria-pressed={transport === kind} disabled={reissuing || remove.isPending || setKey.isPending} onClick={() => {setSelected(kind); setConfirmDelete(false); register.reset(); check.reset(); setKey.reset(); setShowLicense(false); setLicense('')}}>
             {kind === 'masque' ? 'MASQUE' : 'WireGuard'}
           </Button>
         ))}
@@ -277,7 +293,7 @@ function WarpCard({ s, edit, onServer, modeChanged }: CardProps & { onServer: (d
                 key={m}
                 aria-pressed={w.mode === m}
                 type="button"
-                onClick={() => edit((d) => (d.warp.mode = m))}
+                onClick={() => { check.reset(); edit((d) => (d.warp.mode = m)) }}
                 className={
                   'rounded-xl border p-3 text-left transition ' + (w.mode === m ? 'border-primary bg-accent' : 'hover:bg-muted/60')
                 }
@@ -288,7 +304,7 @@ function WarpCard({ s, edit, onServer, modeChanged }: CardProps & { onServer: (d
             ))}
           </div>
 
-          <div>
+          {w.mode !== 'off' && <div>
             <div className="text-sm font-medium">{t('routing.warpServices')}</div>
             <p className="text-xs text-muted-foreground">{t('routing.warpServicesHint')}</p>
             <div className="mt-2 flex flex-wrap gap-2">
@@ -299,7 +315,6 @@ function WarpCard({ s, edit, onServer, modeChanged }: CardProps & { onServer: (d
                     key={sv}
                     type="button"
                     aria-pressed={on}
-                    disabled={w.mode === 'off'}
                     onClick={() =>
                       edit((d) => {
                         d.presets.warpServices = on ? d.presets.warpServices.filter((x) => x !== sv) : [...d.presets.warpServices, sv]
@@ -315,7 +330,7 @@ function WarpCard({ s, edit, onServer, modeChanged }: CardProps & { onServer: (d
                 )
               })}
             </div>
-          </div>
+          </div>}
 
           <div className="rounded-xl bg-muted/60 p-3.5 text-xs text-muted-foreground">
             {t('routing.warpAddress')}: <span className="font-mono break-all">{w.address4}</span>
@@ -649,8 +664,120 @@ function RuleDialog({
 
 const dnsUpstreams = ['cloudflare', 'google', 'quad9', 'adguard', 'system', 'custom']
 const extraPresets = ['yandex', 'cloudflare', 'google', 'quad9', 'adguard']
+const localPresets = ['cloudflare', 'google', 'quad9', 'adguard']
 
-function DnsCard({ s, edit, raw, setRaw }: CardProps & { raw: string | null; setRaw: (v: string) => void }) {
+type DNSView = 'servers' | 'filters' | 'rules' | 'activity' | 'checks'
+
+function LocalDNS({ s, edit, view }: CardProps & { view: DNSView }) {
+  const { t } = useTranslation()
+  const stats = useQuery({ queryKey: ['dns-stats'], queryFn: api.routing.dnsStats, enabled: view === 'activity' && !!s.dns.local, gcTime: 0, refetchInterval: view === 'activity' && s.dns.local ? 5000 : false })
+  const [domain, setDomain] = useState('')
+  const inspect = useMutation({ mutationFn: api.routing.inspectDNS, gcTime: 0 })
+  const filter = s.dns.filter || ''
+  const data = stats.data
+  if (view === 'filters') return (
+    <div className="space-y-4">
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field label={t('localDNS.ads')} hint={t('localDNS.adsHint')}>
+            {id => <Select id={id} value={filter} onChange={e => edit(d => { d.dns.filter = e.target.value })}>
+              <option value="">{t('localDNS.none')}</option>
+              <option value="geo">GeoSite · category-ads-all</option>
+              <option value="light">HaGeZi Light</option>
+              <option value="multi">HaGeZi Normal</option>
+              <option value="pro">HaGeZi Pro</option>
+            </Select>}
+          </Field>
+          <Field label={t('localDNS.threat')} hint={t('localDNS.threatHint')}>
+            {id => <Select id={id} value={s.dns.threat ?? ''} onChange={e => edit(d => { d.dns.threat = e.target.value })}>
+              <option value="">{t('localDNS.none')}</option>
+              <option value="tif.mini">Mini</option>
+              <option value="tif.medium">Medium</option>
+              <option value="tif">Full</option>
+            </Select>}
+          </Field>
+        </div>
+        {s.presets.blockAds && <ToggleRow title={t('localDNS.moveAds')} hint={t('localDNS.moveHint')}
+          checked={!!s.dns.adsDNSOnly} onChange={v => edit(d => { d.dns.adsDNSOnly = v })} />}
+      <div className="border-t pt-4">
+        <h3 className="text-sm font-medium">{t('localDNS.custom')}</h3>
+          <div className="mt-2 grid gap-3 sm:grid-cols-2">
+            {(['deny', 'allow'] as const).map(key => (
+              <Field key={key} label={t(`localDNS.${key}`)}>
+                {id => <textarea id={id} rows={3} value={(s.dns[key] ?? []).join('\n')} spellCheck={false}
+                  placeholder={key === 'deny' ? 'ads.example.org' : 'cdn.ads.example.org'}
+                  className="w-full rounded-lg border border-input bg-card p-2 font-mono text-xs focus-visible:ring-2 focus-visible:ring-ring"
+                  onChange={e => edit(d => { d.dns[key] = e.target.value.split('\n') })} />}
+              </Field>
+            ))}
+          </div>
+          <p className="mt-1 text-xs text-muted-foreground">{t('localDNS.lists')}</p>
+          <div className="mt-3">
+            <Field label={t('localDNS.urls')} hint={t('localDNS.urlHint')}>
+              {id => <textarea id={id} rows={3} value={(s.dns.listURLs ?? []).join('\n')} spellCheck={false}
+                placeholder="https://example.org/domains.txt"
+                className="w-full rounded-lg border border-input bg-card p-2 font-mono text-xs focus-visible:ring-2 focus-visible:ring-ring"
+                onChange={e => edit(d => { d.dns.listURLs = e.target.value.split('\n') })} />}
+            </Field>
+          </div>
+      </div>
+    </div>
+  )
+  if (view === 'checks') return (
+    <div className="text-sm">
+          <Field label={t('localDNS.inspect')} hint={t('localDNS.inspectHint')}>
+            {id => <div className="flex flex-wrap gap-2">
+              <Input id={id} className="min-w-0 flex-1 basis-40" placeholder="example.org" value={domain} onChange={e => { setDomain(e.target.value); inspect.reset() }}
+                onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); if (domain.trim()) inspect.mutate(domain) } }} />
+              <Button type="button" variant="secondary" disabled={!domain.trim() || inspect.isPending} onClick={() => inspect.mutate(domain)}>{t('localDNS.check')}</Button>
+            </div>}
+          </Field>
+          {inspect.isError && <p role="alert" className="mt-1 text-destructive">{t('localDNS.invalid')}</p>}
+          {inspect.data && <p role="status" className="mt-1 break-all">{inspect.data.domain} · {t('localDNS.results.' + inspect.data.reason)}</p>}
+    </div>
+  )
+  if (view !== 'activity') return null
+  return (
+    <div>
+          <ToggleRow title={t('localDNS.log')} hint={t('localDNS.logHint')} checked={!!s.dns.queryLog}
+            onChange={v => edit(d => { d.dns.queryLog = v })} />
+        <div className="mt-3 space-y-2 text-sm tabular-nums">
+          {stats.isPending ? t('localDNS.loading') : stats.isError ? t('common.error') : data?.active ? <>
+            <p>{t('localDNS.day')} · {t('localDNS.stats', data.day ?? data)}</p>
+            {!!data.standby?.length && <p className="mt-1">{t('localDNS.standby')} · {data.standby.map(n => t('routing.dnsUpstreams.' + n)).join(', ')}</p>}
+            {!s.dns.disableCache && <p className="mt-1">{t('localDNS.cacheInfo', { n: data.entries, stale: data.staleHits })}</p>}
+            {data.geoRules > 0 && filter !== 'geo' && <p>GeoSite · {t('localDNS.rules', { n: data.geoRules.toLocaleString() })}</p>}
+            {data.lists?.map((list,i) => <p key={i} className="mt-1">{t('localDNS.list')} {i+1} · {list.rules > 0 && t('localDNS.rules', { n: list.rules.toLocaleString() })}
+              {list.updated > 0 && ' · ' + new Date(list.updated*1000).toLocaleString()}
+              {list.error ? <span className="text-destructive"> {t(list.rules ? 'localDNS.stale' : 'localDNS.missing')}</span> : !list.rules && t('localDNS.loading')}</p>)}
+            {Object.keys(data.wins ?? {}).length > 1 && <p className="mt-1">{t('localDNS.wins')} {Object.entries(data.wins).map(([name,n]) => t(`routing.dnsUpstreams.${name}`) + ' ' + n).join(' · ')}</p>}
+            {filter !== data.filter || (s.dns.threat ?? '') !== (data.threat ?? '') ? <p>{t('routing.unsaved')}</p> : [
+              { name: filter, label: t('localDNS.ads'), count: data.rules, updated: data.updated, error: data.listError },
+              { name: data.threat, label: 'HaGeZi TIF', count: data.threatRules, updated: data.threatUpdated, error: data.threatError },
+            ].map(({ name, label, count, updated, error }) => name && (
+              <div key={name} className="mt-1">
+                {label} · {count > 0 && t('localDNS.rules', { n: count.toLocaleString() })}
+                {updated > 0 && ' · ' + new Date(updated * 1000).toLocaleString()}
+                {error ? <span className="text-destructive"> {t(count ? 'localDNS.stale' : 'localDNS.missing')}</span> :
+                  !count && t(name === 'geo' ? 'localDNS.noGeo' : 'localDNS.loading')}
+              </div>
+            ))}
+            {data.logging && s.dns.queryLog && <div className="border-t pt-3 text-xs">
+              <h3 className="text-sm font-medium">{t('localDNS.log')} ({data.log?.length ?? 0})</h3>
+              <div className="mt-2 max-h-64 divide-y overflow-auto">
+                {data.log?.map((row, i) => <div className="flex flex-wrap justify-between gap-1 py-1" key={i}>
+                  <span>{new Date(row.at*1000).toLocaleTimeString()}</span>
+                  <span className="min-w-0 flex-1 basis-32 break-all">{row.domain}</span>
+                  <span>{t('localDNS.results.' + row.reason)}</span>
+                </div>)}
+              </div>
+            </div>}
+          </> : t('localDNS.inactive')}
+        </div>
+    </div>
+  )
+}
+
+function DnsCard({ s, edit, selected, setSelected, raw, setRaw }: CardProps & { selected: DNSView; setSelected: (v: DNSView) => void; raw: string | null; setRaw: (v: string) => void }) {
   const { t } = useTranslation()
   const hostsText = raw ?? (s.dns.hosts ?? []).map((h) => `${h.name} ${h.ip}`).join('\n')
   const commitHosts = (text: string) =>
@@ -666,109 +793,161 @@ function DnsCard({ s, edit, raw, setRaw }: CardProps & { raw: string | null; set
     edit((d) => {
       d.dns.extra = [...(d.dns.extra ?? []), { server: 'yandex', domains: ['domain:ru', 'domain:xn--p1ai', 'geosite:category-ru'] }]
     })
-  const flags = ['disableCache', 'disableFallback', 'disableFallbackIfMatch', 'parallel', 'systemHosts'] as const
+  const views: DNSView[] = s.dns.local ? ['servers', 'filters', 'rules', 'activity', 'checks'] : ['servers', 'rules', 'checks']
+  const view = views.includes(selected) ? selected : 'servers'
+  const providers = [s.dns.upstream, ...(s.dns.resolvers ?? [])]
+  const available = localPresets.includes(s.dns.upstream)
+  const changeProvider = (name: string, checked: boolean) => {
+    const next = checked ? [...providers, name] : providers.filter(n => n !== name)
+    if (!next.length) return
+    edit(d => {
+      d.dns.upstream = next[0]
+      d.dns.resolvers = next.slice(1)
+    })
+  }
+  const flags = ['disableFallback', 'disableFallbackIfMatch', 'parallel', 'systemHosts'] as const
 
   return (
-    <Section icon={<Globe className="h-5 w-5" />} title={t('routing.dns')} hint={t('routing.dnsHint')}>
-      <div className="grid gap-4 sm:grid-cols-2">
-        <Field label={t('routing.dnsUpstream')}>
-          {(id) => (
-            <Select id={id} value={s.dns.upstream} onChange={(e) => edit((d) => (d.dns.upstream = e.target.value))}>
-              {dnsUpstreams.map((u) => (
-                <option key={u} value={u}>
-                  {t(`routing.dnsUpstreams.${u}`)}
-                </option>
-              ))}
-            </Select>
-          )}
-        </Field>
-        <Field label={t('routing.dnsStrategy')}>
-          {(id) => (
-            <Select id={id} value={s.dns.strategy} onChange={(e) => edit((d) => (d.dns.strategy = e.target.value as RoutingSettings['dns']['strategy']))}>
-              {(['prefer4', 'ipv4', 'both'] as const).map((v) => (
-                <option key={v} value={v}>
-                  {t(`routing.dnsStrategies.${v}`)}
-                </option>
-              ))}
-            </Select>
-          )}
-        </Field>
+    <Section icon={<Globe className="h-5 w-5" />} title={t('routing.dns')}>
+      <div className="mb-4 flex flex-wrap gap-1 border-b pb-3">
+        {views.map(v => (
+          <Button type="button" key={v} size="sm" variant={v === view ? 'secondary' : 'ghost'}
+            aria-pressed={v === view} onClick={() => setSelected(v)}>
+            {t('localDNS.views.' + v)}
+          </Button>
+        ))}
       </div>
-      {s.dns.upstream === 'custom' && (
-        <div className="mt-4">
-          <Field label={t('routing.dnsCustom')} hint={t('routing.dnsCustomHint')}>
-            {(id) => <Input id={id} value={s.dns.custom} onChange={(e) => edit((d) => (d.dns.custom = e.target.value))} placeholder="https://dns.example/dns-query" />}
+      {view === 'servers' && <>
+        <ToggleRow title={t('localDNS.title')} hint={t(available ? 'localDNS.hint' : 'localDNS.preset')}
+          checked={!!s.dns.local} disabled={!available && !s.dns.local} onChange={v => edit(d => { d.dns.local = v })} />
+        {s.dns.local && (
+          <fieldset className="my-4">
+            <legend className="text-sm font-medium">{t('localDNS.race')}</legend>
+            <p className="mt-1 text-xs text-muted-foreground">{t('localDNS.raceHint')}</p>
+            <div className="mt-2 grid gap-x-4 sm:grid-cols-2">
+              {localPresets.map(name => (
+                <label key={name} className="flex items-center gap-2 py-2 text-sm">
+                  <input type="checkbox" className="size-4 accent-primary" checked={providers.includes(name)}
+                    disabled={providers.length === 1 && providers[0] === name}
+                    onChange={e => changeProvider(name, e.target.checked)} />
+                  {t('routing.dnsUpstreams.' + name)}
+                </label>
+              ))}
+            </div>
+          </fieldset>
+        )}
+        <div className="mt-3 grid gap-4 sm:grid-cols-2">
+          {!s.dns.local && (
+            <Field label={t('routing.dnsUpstream')}>
+              {(id) => (
+                <Select id={id} value={s.dns.upstream} onChange={(e) => edit((d) => {
+                  const next = e.target.value
+                  d.dns.resolvers = d.dns.resolvers?.filter(n => n !== next)
+                  d.dns.upstream = next
+                })}>
+                  {dnsUpstreams.map((u) => (
+                    <option key={u} value={u}>
+                      {t(`routing.dnsUpstreams.${u}`)}
+                    </option>
+                  ))}
+                </Select>
+              )}
+            </Field>
+          )}
+          <Field label={t('routing.dnsStrategy')}>
+            {(id) => (
+              <Select id={id} value={s.dns.strategy} onChange={(e) => edit((d) => (d.dns.strategy = e.target.value as RoutingSettings['dns']['strategy']))}>
+                {(['prefer4', 'ipv4', 'both'] as const).map((v) => (
+                  <option key={v} value={v}>
+                    {t(`routing.dnsStrategies.${v}`)}
+                  </option>
+                ))}
+              </Select>
+            )}
           </Field>
         </div>
-      )}
-
-      <DnsDiagnostics />
-
-      <div className="mt-5 border-t pt-4">
-        <div className="flex flex-wrap items-start justify-between gap-2">
-          <div>
-            <div className="text-sm font-medium">{t('routing.dnsExtra')}</div>
-            <p className="text-xs text-muted-foreground">{t('routing.dnsExtraHint')}</p>
-          </div>
-          <Button size="sm" variant="secondary" onClick={() => edit((d) => (d.dns.extra = [...(d.dns.extra ?? []), { server: 'yandex', domains: [] }]))}>
-            <Plus className="h-4 w-4" />
-            {t('routing.dnsExtraAdd')}
-          </Button>
-        </div>
-        {extra.length === 0 ? (
-          <button type="button" onClick={addRu} className="mt-3 w-full rounded-xl border border-dashed p-3 text-left text-sm text-muted-foreground hover:bg-muted/60">
-            {t('routing.dnsExtraRu')}
-          </button>
-        ) : (
-          <div className="mt-3 space-y-3">
-            {extra.map((e, i) => {
-              const preset = extraPresets.includes(e.server)
-              return (
-                <div key={i} className="rounded-lg border p-3">
-                  <div className="flex flex-wrap gap-2">
-                    <Select
-                      value={preset ? e.server : 'custom'}
-                      onChange={(ev) => edit((d) => (d.dns.extra[i].server = ev.target.value === 'custom' ? '' : ev.target.value))}
-                      className="w-auto min-w-48"
-                      aria-label={t('routing.dnsUpstream')}
-                    >
-                      {extraPresets.map((p) => (
-                        <option key={p} value={p}>
-                          {t(`routing.dnsUpstreams.${p}`)}
-                        </option>
-                      ))}
-                      <option value="custom">{t('routing.dnsUpstreams.custom')}</option>
-                    </Select>
-                    {!preset && (
-                      <Input
-                        value={e.server}
-                        onChange={(ev) => edit((d) => (d.dns.extra[i].server = ev.target.value))}
-                        placeholder="https://dns.example/dns-query"
-                        className="min-w-0 flex-1"
-                      />
-                    )}
-                    <Button variant="ghost" size="icon" aria-label={t('common.delete')} onClick={() => edit((d) => d.dns.extra.splice(i, 1))}>
-                      <Trash2 className="h-4 w-4" />
-                    </Button>
-                  </div>
-                  <textarea
-                    rows={3}
-                    value={e.domains.join('\n')}
-                    onChange={(ev) => edit((d) => (d.dns.extra[i].domains = ev.target.value.split('\n')))}
-                    placeholder={'domain:ru\ngeosite:category-ru'}
-                    aria-label={t('routing.dnsExtraDomains')}
-                    className="mt-2 w-full rounded-xl border border-input bg-card px-3 py-2 font-mono text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  />
-                </div>
-              )
-            })}
+        {s.dns.upstream === 'custom' && (
+          <div className="mt-4">
+            <Field label={t('routing.dnsCustom')} hint={t('routing.dnsCustomHint')}>
+              {(id) => <Input id={id} value={s.dns.custom} onChange={(e) => edit((d) => (d.dns.custom = e.target.value))} placeholder="https://dns.example/dns-query" />}
+            </Field>
           </div>
         )}
-        <p className="mt-2 text-xs text-muted-foreground">{t('routing.dnsHysteriaNote')}</p>
-      </div>
-
-      <details className="mt-4 border-t pt-4">
-        <summary className="cursor-pointer text-sm font-medium">{t('routing.dnsExpert')}</summary>
+        <div className="mt-4 divide-y border-t">
+          <ToggleRow title={t('localDNS.cache')} hint={t('localDNS.cacheHint')}
+            checked={!s.dns.disableCache} onChange={v => edit(d => { d.dns.disableCache = !v })} />
+          {s.dns.local && <>
+          <ToggleRow title={t('localDNS.reserve')} hint={t('localDNS.reserveHint')} disabled={s.dns.disableCache}
+            checked={!s.dns.disableCache && !!s.dns.stale} onChange={v => edit(d => { d.dns.stale = v })} />
+        <ToggleRow title={t('localDNS.fakeIP')} hint={t(s.client === 'all' ? 'localDNS.fakeHint' : 'localDNS.fakeSplit')}
+          checked={s.client === 'all' && !!s.dns.clientFakeIP} disabled={s.client !== 'all'} onChange={v => edit(d => { d.dns.clientFakeIP = v })} />
+          </>}
+        </div>
+      </>}
+      {s.dns.local && <LocalDNS s={s} edit={edit} view={view} />}
+      {view === 'rules' && <>
+        <h3 className="text-sm font-medium">{t('routing.dnsExtra')} ({extra.length})</h3>
+        <div className="mt-3">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <p className="text-xs text-muted-foreground">{t('routing.dnsExtraHint')}</p>
+            </div>
+            <Button size="sm" variant="secondary" onClick={() => edit((d) => (d.dns.extra = [...(d.dns.extra ?? []), { server: 'yandex', domains: [] }]))}>
+              <Plus className="h-4 w-4" />
+              {t('routing.dnsExtraAdd')}
+            </Button>
+          </div>
+          {extra.length === 0 ? (
+            <button type="button" onClick={addRu} className="mt-3 w-full rounded-xl border border-dashed p-3 text-left text-sm text-muted-foreground hover:bg-muted/60">
+              {t('routing.dnsExtraRu')}
+            </button>
+          ) : (
+            <div className="mt-3 space-y-3">
+              {extra.map((e, i) => {
+                const preset = extraPresets.includes(e.server)
+                return (
+                  <div key={i} className="rounded-lg border p-3">
+                    <div className="flex flex-wrap gap-2">
+                      <Select
+                        value={preset ? e.server : 'custom'}
+                        onChange={(ev) => edit((d) => (d.dns.extra[i].server = ev.target.value === 'custom' ? '' : ev.target.value))}
+                        className="w-auto min-w-48"
+                        aria-label={t('routing.dnsExtraAdd')}
+                      >
+                        {extraPresets.map((p) => (
+                          <option key={p} value={p}>
+                            {t(`routing.dnsUpstreams.${p}`)}
+                          </option>
+                        ))}
+                        <option value="custom">{t('routing.dnsUpstreams.custom')}</option>
+                      </Select>
+                      {!preset && (
+                        <Input
+                          value={e.server}
+                          onChange={(ev) => edit((d) => (d.dns.extra[i].server = ev.target.value))}
+                          placeholder="https://dns.example/dns-query"
+                          className="min-w-0 flex-1"
+                        />
+                      )}
+                      <Button variant="ghost" size="icon" aria-label={t('common.delete')} onClick={() => edit((d) => d.dns.extra.splice(i, 1))}>
+                        <Trash2 className="h-4 w-4" />
+                      </Button>
+                    </div>
+                    <textarea
+                      rows={3}
+                      value={e.domains.join('\n')}
+                      onChange={(ev) => edit((d) => (d.dns.extra[i].domains = ev.target.value.split('\n')))}
+                      placeholder={'domain:ru\ngeosite:category-ru'}
+                      aria-label={t('routing.dnsExtraDomains')}
+                      className="mt-2 w-full rounded-xl border border-input bg-card px-3 py-2 font-mono text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    />
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+        <h3 className="mt-4 border-t pt-4 text-sm font-medium">{t('routing.dnsExpert')}</h3>
         <div className="mt-3 divide-y">
           {flags.map((k) => (
             <ToggleRow key={k} title={t(`routing.dnsFlags.${k}`)} hint={t(`routing.dnsFlags.${k}Hint`)} checked={Boolean(s.dns[k])} onChange={(v) => edit((d) => (d.dns[k] = v))} />
@@ -794,7 +973,11 @@ function DnsCard({ s, edit, raw, setRaw }: CardProps & { raw: string | null; set
             )}
           </Field>
         </div>
-      </details>
+      </>}
+      <div hidden={view !== 'checks'}>
+        <DnsDiagnostics />
+        <BrowserDNS />
+      </div>
     </Section>
   )
 }

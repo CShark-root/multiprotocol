@@ -27,16 +27,25 @@ const (
 	EventCertFailed = "cert.failed"
 )
 
-// DomainSettings is the DuckDNS name and how its A record is kept.
+// DomainSettings stores the provider, DNS name and how its A record is kept.
 type DomainSettings struct {
-	Name    string `json:"name"`    // "myvpn" for myvpn.duckdns.org
-	Token   string `json:"token"`   // never sent back to the UI
-	IPMode  string `json:"ipMode"`  // "auto" (the address DuckDNS sees) or "custom"
-	IP      string `json:"ip"`      // for "custom", e.g. a LAN address on a test VM
-	Staging bool   `json:"staging"` // Let's Encrypt staging: untrusted test certificates
+	Provider string `json:"provider,omitempty"`
+	ZoneID   string `json:"zoneId,omitempty"`
+	RecordID string `json:"recordId,omitempty"`
+	Wildcard bool   `json:"wildcard,omitempty"`
+	Proxied  bool   `json:"proxied,omitempty"`
+	Adopt    bool   `json:"-"`
+	Name     string `json:"name"`    // "myvpn" for myvpn.duckdns.org
+	Token    string `json:"token"`   // never sent back to the UI
+	IPMode   string `json:"ipMode"`  // "auto" (the address DuckDNS sees) or "custom"
+	IP       string `json:"ip"`      // for "custom", e.g. a LAN address on a test VM
+	Staging  bool   `json:"staging"` // Let's Encrypt staging: untrusted test certificates
 }
 
 func (d DomainSettings) Domain() string {
+	if d.Provider == "cloudflare" {
+		return d.Name
+	}
 	if d.Name == "" {
 		return ""
 	}
@@ -45,6 +54,7 @@ func (d DomainSettings) Domain() string {
 
 // DomainStatus is what happened last.
 type DomainStatus struct {
+	Address     string    `json:"address,omitempty"`
 	IPUpdatedAt time.Time `json:"ipUpdatedAt"`
 	IPError     string    `json:"ipError"`
 	LastAttempt time.Time `json:"lastAttempt"`
@@ -122,12 +132,12 @@ func (d *Domains) Cert() *domain.Cert {
 
 func (d *Domains) activePair(sni string) *domainPair {
 	c := d.cert.Load()
-	if c == nil || sni == "" || !strings.EqualFold(c.info.Domain, sni) {
+	if c == nil || sni == "" {
 		return nil
 	}
 	now := d.now()
 	leaf := c.pair.Leaf
-	if leaf == nil || now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
+	if leaf == nil || leaf.VerifyHostname(sni) != nil || now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
 		return nil
 	}
 	return c
@@ -154,7 +164,7 @@ func (d *Domains) GetCertificate(fallback tls.Certificate) func(*tls.ClientHello
 }
 
 func (d *Domains) Get(ctx context.Context) (DomainSettings, error) {
-	s := DomainSettings{IPMode: "auto"}
+	s := DomainSettings{Provider: "duckdns", IPMode: "auto"}
 	_, err := d.store.GetSetting(ctx, domainKey, &s)
 	return s, err
 }
@@ -177,17 +187,44 @@ func (d *Domains) Save(ctx context.Context, adminID int64, in DomainSettings) (D
 	if err != nil {
 		return cur, err
 	}
-	name, ok := domain.DuckName(in.Name)
-	if !ok {
-		return cur, validate.Fail("name", "letters, digits and dashes, as on duckdns.org")
+
+	if in.Provider == "" {
+		in.Provider = "duckdns"
 	}
-	in.Name = name
-	in.Token = strings.ToLower(strings.TrimSpace(in.Token))
-	if in.Token == "" {
+	in.Token = strings.TrimSpace(in.Token)
+	if in.Token == "" && in.Provider == cur.Provider {
 		in.Token = cur.Token
 	}
-	if !domain.ValidDuckToken(in.Token) {
-		return cur, validate.Fail("token", "the token from duckdns.org looks like xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx")
+	in.RecordID = ""
+	switch in.Provider {
+	case "cloudflare":
+		in.Name = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(in.Name)), ".")
+		in.ZoneID = strings.ToLower(strings.TrimSpace(in.ZoneID))
+		if !domain.ValidName(in.Name) {
+			return cur, validate.Fail("name", "Expected a full DNS name")
+		}
+		if len(in.ZoneID) != 32 {
+			return cur, validate.Fail("zoneId", "Expected a 32-character zone ID")
+		}
+		if !in.cloudflare().Valid() {
+			return cur, validate.Fail("token", "Invalid Cloudflare API token or zone ID")
+		}
+		if cur.Provider == in.Provider && cur.ZoneID == in.ZoneID && cur.Name == in.Name {
+			in.RecordID = cur.RecordID
+		}
+	case "duckdns":
+		name, ok := domain.DuckName(in.Name)
+		if !ok {
+			return cur, validate.Fail("name", "letters, digits and dashes, as on duckdns.org")
+		}
+		in.Name = name
+		in.Token = strings.ToLower(in.Token)
+		if !domain.ValidDuckToken(in.Token) {
+			return cur, validate.Fail("token", "Invalid DuckDNS token")
+		}
+		in.ZoneID, in.Proxied, in.Wildcard = "", false, false
+	default:
+		return cur, validate.Fail("provider", "Unknown DNS provider")
 	}
 	switch in.IPMode {
 	case "auto":
@@ -200,10 +237,21 @@ func (d *Domains) Save(ctx context.Context, adminID int64, in DomainSettings) (D
 	default:
 		return cur, validate.Fail("ipMode", "auto or custom")
 	}
+	var address string
+	if cf := in.cloudflare(); cf != nil {
+		in.RecordID, address, err = cf.Sync(ctx, in.Name, in.IP, in.RecordID, in.Proxied, in.Adopt)
+		if err != nil {
+			if errors.Is(err, domain.ErrExisting) {
+				return cur, validate.Fail("adopt", err.Error())
+			}
+			return cur, validate.Fail("form", err.Error())
+		}
+		in.Adopt = false
+	}
 	if err := d.store.SetSetting(ctx, domainKey, in); err != nil {
 		return cur, err
 	}
-	if cur.Name != in.Name {
+	if cur.Domain() != in.Domain() {
 		d.cert.Store(nil)
 		d.store.SetSetting(ctx, domainStatusKey, DomainStatus{})
 		if d.onCert != nil {
@@ -211,7 +259,13 @@ func (d *Domains) Save(ctx context.Context, adminID int64, in DomainSettings) (D
 		}
 	}
 	writeAudit(ctx, d.store, d.now(), adminID, "domain.update", "domain", 0, map[string]any{"name": in.Domain(), "ipMode": in.IPMode, "staging": in.Staging})
-	d.updateIP(ctx, in)
+	if address != "" {
+		st := d.Status(ctx)
+		st.Address, st.IPUpdatedAt, st.IPError = address, d.now().UTC(), ""
+		d.store.SetSetting(ctx, domainStatusKey, st)
+	} else {
+		d.updateIP(ctx, in)
+	}
 	return in, nil
 }
 
@@ -236,9 +290,29 @@ func (d *Domains) Delete(ctx context.Context, adminID int64) error {
 	return nil
 }
 
+func (s DomainSettings) cloudflare() *domain.Cloudflare {
+	if s.Provider != "cloudflare" {
+		return nil
+	}
+	return &domain.Cloudflare{ZoneID: s.ZoneID, Token: s.Token}
+}
+
 func (d *Domains) updateIP(ctx context.Context, s DomainSettings) error {
 	st := d.Status(ctx)
-	err := domain.DuckSetIP(ctx, s.Name, s.Token, s.IP)
+	var err error
+	if cf := s.cloudflare(); cf != nil {
+		var id, ip string
+		id, ip, err = cf.Sync(ctx, s.Name, s.IP, s.RecordID, s.Proxied, false)
+		if err == nil {
+			st.Address = ip
+			if id != s.RecordID {
+				s.RecordID = id
+				err = d.store.SetSetting(ctx, domainKey, s)
+			}
+		}
+	} else {
+		err = domain.DuckSetIP(ctx, s.Name, s.Token, s.IP)
+	}
 	if err != nil {
 		st.IPError = err.Error()
 	} else {
@@ -251,35 +325,48 @@ func (d *Domains) updateIP(ctx context.Context, s DomainSettings) error {
 
 var ErrNoDomain = errors.New("set up the domain first")
 
-// Issue gets a new certificate now. It takes a minute or two (DNS has to
-// propagate), so callers run it with a generous context.
-func (d *Domains) Issue(ctx context.Context, adminID int64) (*domain.Cert, error) {
+// PrepareIssue reserves the configured domain before the API accepts a job.
+// The caller must run the returned task once.
+func (d *Domains) PrepareIssue(ctx context.Context, adminID int64) (func(context.Context) error, error) {
 	if !d.mu.TryLock() {
-		return nil, errors.New("a certificate is already being issued")
+		return nil, store.ErrConflict
 	}
-	defer d.mu.Unlock()
 	s, err := d.Get(ctx)
+	if err == nil && (s.Name == "" || s.Token == "") {
+		err = ErrNoDomain
+	}
 	if err != nil {
+		d.mu.Unlock()
 		return nil, err
 	}
-	if s.Name == "" || s.Token == "" {
-		return nil, ErrNoDomain
-	}
+	d.progress.Store("account")
+	return func(parent context.Context) error {
+		defer d.mu.Unlock()
+		ctx, cancel := context.WithTimeout(parent, 10*time.Minute)
+		defer cancel()
+		return d.issueLocked(ctx, adminID, s)
+	}, nil
+}
+
+func (d *Domains) issueLocked(ctx context.Context, adminID int64, s DomainSettings) error {
 	defer d.progress.Store("")
 	st := d.Status(ctx)
 	st.LastAttempt = d.now().UTC()
-	c, err := domain.Issue(ctx, d.dir, s.Staging, s.Name, s.Token, func(p string) { d.progress.Store(p) })
-	if err == nil && !strings.EqualFold(c.Domain, s.Domain()) {
+	d.store.SetSetting(ctx, domainStatusKey, st)
+	c, err := domain.Issue(ctx, d.dir, s.Staging, s.Domain(), s.Token, s.cloudflare(), s.Wildcard, func(p string) { d.progress.Store(p) })
+	if err == nil && (!strings.EqualFold(c.Domain, s.Domain()) || c.Wildcard != s.Wildcard) {
 		err = errors.New("certificate does not match the requested domain")
 	}
 	if err == nil {
 		err = saveDomainPair(d.dir, c)
 	}
 	if err != nil {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
 		st.LastError, st.Progress = err.Error(), ""
 		d.store.SetSetting(ctx, domainStatusKey, st)
 		d.events.Add(ctx, EventCertFailed, "warning", 0, "", map[string]any{"domain": s.Domain(), "error": err.Error()})
-		return nil, err
+		return err
 	}
 	d.setCert(c)
 	st.LastError, st.Progress = "", ""
@@ -291,41 +378,58 @@ func (d *Domains) Issue(ctx context.Context, adminID int64) (*domain.Cert, error
 	if d.onCert != nil {
 		d.onCert(ctx, c)
 	}
-	return c, nil
+	return nil
 }
 
-// Run keeps the DNS record current and renews the certificate 30 days
-// before it expires; checked shortly after start and then every 12 hours.
+func (s DomainSettings) ipInterval() time.Duration {
+	if s.Provider == "cloudflare" && s.IPMode == "auto" {
+		return 5 * time.Minute
+	}
+	return 12 * time.Hour
+}
+
 func (d *Domains) Run(ctx context.Context) {
-	t := time.NewTimer(time.Minute)
+	t := time.NewTicker(time.Minute)
 	defer t.Stop()
+	var lastCheck time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		}
-		t.Reset(12 * time.Hour)
-		s, err := d.Get(ctx)
-		if err != nil || s.Name == "" || s.Token == "" {
-			continue
-		}
-		if err := d.updateIP(ctx, s); err != nil {
-			d.log.Warn("duckdns update", "err", err)
-		}
-		c := d.Cert()
-		if c != nil && c.Domain == s.Domain() && c.NotAfter.Sub(d.now()) > renewBefore {
-			continue
-		}
-		if c == nil && d.Status(ctx).LastAttempt.IsZero() {
-			continue // never issued by the admin: do not start on our own
-		}
-		ictx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-		if _, err := d.Issue(ictx, 0); err != nil {
-			d.log.Warn("certificate renewal", "err", err)
-		}
-		cancel()
+		lastCheck = d.maintain(ctx, lastCheck)
 	}
+}
+
+func (d *Domains) maintain(ctx context.Context, lastCheck time.Time) time.Time {
+	if !d.mu.TryLock() {
+		return lastCheck
+	}
+	defer d.mu.Unlock()
+	s, err := d.Get(ctx)
+	if err != nil || s.Name == "" || s.Token == "" {
+		return time.Time{}
+	}
+	now := d.now()
+	if !lastCheck.IsZero() && now.Sub(lastCheck) < s.ipInterval() {
+		return lastCheck
+	}
+	if err := d.updateIP(ctx, s); err != nil {
+		d.log.Warn("DNS update", "err", err)
+	}
+	c := d.Cert()
+	last := d.Status(ctx).LastAttempt
+	// Never start without a manual attempt, or hammer ACME when DDNS polls frequently.
+	if (c == nil && last.IsZero()) || (c != nil && c.NotAfter.Sub(now) > renewBefore) || (!last.IsZero() && now.Sub(last) < 12*time.Hour) {
+		return now
+	}
+	ictx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	if err := d.issueLocked(ictx, 0, s); err != nil {
+		d.log.Warn("certificate renewal", "err", err)
+	}
+	return now
 }
 
 // Keep the old key until the new certificate is in place. If interrupted

@@ -8,17 +8,17 @@ func ExcludedByQuota(ib store.Inbound, u store.User) bool {
 	return ib.Protocol == "hysteria2" && u.QuotaExceeded() && u.QuotaAction == "throttle"
 }
 
-// Preview describes what the generators emit, not what a particular app
-// version can import. Neither credentials nor generated configs belong here.
+// Preview describes generator output without credentials or generated configs.
 type Preview struct {
-	InboundID int64  `json:"inboundId"`
-	Remark    string `json:"remark"`
-	Protocol  string `json:"protocol"`
-	Transport string `json:"transport"`
-	Reason    string `json:"reason,omitempty"`
-	Links     bool   `json:"links"`
-	SingBox   bool   `json:"singbox"`
-	Mihomo    bool   `json:"mihomo"`
+	InboundID     int64  `json:"inboundId"`
+	Remark        string `json:"remark"`
+	Protocol      string `json:"protocol"`
+	Transport     string `json:"transport"`
+	Reason        string `json:"reason,omitempty"`
+	Links         bool   `json:"links"`
+	SingBox       bool   `json:"singbox"`
+	LegacyReality string `json:"legacyReality,omitempty"`
+	Mihomo        bool   `json:"mihomo"`
 }
 
 func PreviewInbound(ib store.Inbound, u store.User, host string, hasLink bool) Preview {

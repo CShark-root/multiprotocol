@@ -6,13 +6,13 @@ import { api, type ServerHistory, type ServerHistoryPeriod } from '@/lib/api'
 import { formatBitrate, formatDuration } from '@/lib/utils'
 import { Button, Dialog, Select } from './ui'
 
-const metrics = ['load', 'memory', 'disk', 'rx', 'tx', 'uptime'] as const
+const metrics = ['cpu', 'load', 'memory', 'disk', 'rx', 'tx', 'uptime'] as const
 type Metric = typeof metrics[number]
 const periods = { '1h': 'hour', '6h': 'six', '24h': 'day', '7d': 'week', '30d': 'month' } as const
 
 type HistoryProps = { node?: number; name?: string; metric?: Metric; children?: ReactNode }
 
-export function HistoryButton({ node = 0, name, metric = 'load', children }: HistoryProps) {
+export function HistoryButton({ node = 0, name, metric = 'cpu', children }: HistoryProps) {
   const { t } = useTranslation()
   const [open, setOpen] = useState(false)
   const title = t('serverHistory.title')
@@ -124,7 +124,7 @@ function HistoryPlot({ data, metric }: { data: ServerHistory; metric: Exclude<Me
   const byTime = new Map(buckets.map(b => [b.start, b]))
   const times = Array.from({ length: count }, (_, i) => from + i * step)
   const point = byTime.get(current)
-  const pct = metric === 'load' || metric === 'memory' || metric === 'disk'
+  const pct = metric === 'cpu' || metric === 'load' || metric === 'memory' || metric === 'disk'
   const lng = i18n.language
   const label = (v?: number | null) => v == null ? t('serverHistory.missing') : pct
     ? v.toLocaleString(lng, { maximumFractionDigits: 1 }) + '%'

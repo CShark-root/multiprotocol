@@ -1,5 +1,5 @@
 // Package domain gets a real TLS certificate for the panel's domain: it
-// keeps the DuckDNS record pointing at the server and obtains Let's Encrypt
+// keeps the DNS record pointing at the server and obtains Let's Encrypt
 // certificates over the DNS-01 challenge, which needs no open port, so it
 // works behind NAT (a test VM) as well as on a VPS.
 package domain
@@ -12,12 +12,13 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"crypto/x509/pkix"
+
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -95,6 +96,7 @@ type Cert struct {
 	CertPEM  []byte
 	KeyPEM   []byte
 	Domain   string
+	Wildcard bool
 	NotAfter time.Time
 	Issuer   string
 }
@@ -115,6 +117,17 @@ func ParseCert(certPEM, keyPEM []byte) (*Cert, error) {
 	c := &Cert{CertPEM: certPEM, KeyPEM: keyPEM, NotAfter: leaf.NotAfter, Issuer: leaf.Issuer.CommonName}
 	if len(leaf.DNSNames) > 0 {
 		c.Domain = leaf.DNSNames[0]
+		for _, n := range leaf.DNSNames {
+			if !strings.HasPrefix(n, "*.") {
+				c.Domain = n
+				break
+			}
+		}
+	}
+	for _, n := range leaf.DNSNames {
+		if strings.EqualFold(n, "*."+c.Domain) {
+			c.Wildcard = true
+		}
 	}
 	if leaf.Issuer.Organization != nil && len(leaf.Issuer.Organization) > 0 {
 		c.Issuer = strings.TrimSpace(leaf.Issuer.Organization[0] + " " + leaf.Issuer.CommonName)
@@ -122,12 +135,20 @@ func ParseCert(certPEM, keyPEM []byte) (*Cert, error) {
 	return c, nil
 }
 
-// Issue obtains a certificate for name.duckdns.org from Let's Encrypt
+// Issue obtains a certificate for the configured domain from Let's Encrypt
 // (staging for tests) via DNS-01. The ACME account key lives in dir.
 // Calling it means agreeing to the Let's Encrypt subscriber agreement; the
 // UI says so next to the button.
-func Issue(ctx context.Context, dir string, staging bool, name, token string, progress func(string)) (*Cert, error) {
-	domain := name + ".duckdns.org"
+func Issue(ctx context.Context, dir string, staging bool, domain, token string, cf *Cloudflare, wildcard bool, progress func(string)) (*Cert, error) {
+	names := []string{domain}
+	if cf != nil {
+		if err := cf.checkZone(ctx, domain); err != nil {
+			return nil, err
+		}
+		if wildcard {
+			names = append(names, "*."+domain)
+		}
+	}
 	directory, keyFile := LetsEncrypt, "account.key"
 	if staging {
 		directory, keyFile = LetsEncryptStaging, "account-staging.key"
@@ -144,11 +165,16 @@ func Issue(ctx context.Context, dir string, staging bool, name, token string, pr
 	if _, err := cl.Register(ctx, &acme.Account{}, acme.AcceptTOS); err != nil && !errors.Is(err, acme.ErrAccountAlreadyExists) {
 		return nil, fmt.Errorf("let's encrypt account: %w", err)
 	}
-	order, err := cl.AuthorizeOrder(ctx, acme.DomainIDs(domain))
+	order, err := cl.AuthorizeOrder(ctx, acme.DomainIDs(names...))
 	if err != nil {
 		return nil, fmt.Errorf("order: %w", err)
 	}
-	defer duckTXT(context.Background(), name, token, "")
+
+	type pendingChallenge struct {
+		url, value string
+		challenge  *acme.Challenge
+	}
+	var pending []pendingChallenge
 	for _, zurl := range order.AuthzURLs {
 		z, err := cl.GetAuthorization(ctx, zurl)
 		if err != nil {
@@ -171,18 +197,45 @@ func Issue(ctx context.Context, dir string, staging bool, name, token string, pr
 			return nil, err
 		}
 		progress("dns")
-		if err := duckTXT(ctx, name, token, value); err != nil {
+		var cleanup func(context.Context) error
+		if cf != nil {
+			cleanup, err = cf.present(ctx, domain, value)
+		} else {
+			name := strings.TrimSuffix(domain, ".duckdns.org")
+			err = duckTXT(ctx, name, token, value)
+			cleanup = func(ctx context.Context) error { return duckTXT(ctx, name, token, "") }
+		}
+		if err != nil {
 			return nil, err
 		}
+		defer func() {
+			cleanCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			if err := cleanup(cleanCtx); err != nil {
+				slog.Warn("DNS challenge cleanup failed", "domain", domain, "err", err)
+			}
+		}()
+		pending = append(pending, pendingChallenge{z.URI, value, chal})
+	}
+	// Both authorizations use the same TXT name. Publish the entire RRset
+	// before any recursive resolver can cache just one of the values.
+	if len(pending) > 0 {
 		progress("propagation")
-		if err := waitTXT(ctx, "_acme-challenge."+domain, value); err != nil {
+		values := make([]string, 0, len(pending))
+		for _, p := range pending {
+			values = append(values, p.value)
+		}
+		if err := waitTXT(ctx, "_acme-challenge."+domain, values); err != nil {
 			return nil, err
 		}
 		progress("validation")
+	}
+	for _, p := range pending {
+		chal := p.challenge
 		if _, err := cl.Accept(ctx, chal); err != nil {
 			return nil, fmt.Errorf("accept challenge: %w", err)
 		}
-		if _, err := cl.WaitAuthorization(ctx, z.URI); err != nil {
+		if _, err := cl.WaitAuthorization(ctx, p.url); err != nil {
 			return nil, fmt.Errorf("let's encrypt could not verify the domain: %w", err)
 		}
 	}
@@ -195,7 +248,7 @@ func Issue(ctx context.Context, dir string, staging bool, name, token string, pr
 		return nil, err
 	}
 	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
-		Subject: pkix.Name{CommonName: domain}, DNSNames: []string{domain},
+		DNSNames: names,
 	}, key)
 	if err != nil {
 		return nil, err
@@ -218,13 +271,13 @@ func Issue(ctx context.Context, dir string, staging bool, name, token string, pr
 // waitTXT polls public resolvers until both see the record (DuckDNS
 // usually publishes within seconds), then leaves a little slack for the
 // resolvers Let's Encrypt itself uses.
-func waitTXT(ctx context.Context, name, value string) error {
+func waitTXT(ctx context.Context, name string, values []string) error {
 	deadline := time.Now().Add(3 * time.Minute)
 	resolvers := []string{"https://cloudflare-dns.com/dns-query", "https://dns.google/resolve"}
 	for time.Now().Before(deadline) {
 		seen := 0
 		for _, r := range resolvers {
-			if ok, _ := hasTXT(ctx, r, name, value); ok {
+			if ok, _ := hasTXT(ctx, r, name, values); ok {
 				seen++
 			}
 		}
@@ -245,7 +298,7 @@ func waitTXT(ctx context.Context, name, value string) error {
 	return errors.New("the DNS record did not show up within 3 minutes")
 }
 
-func hasTXT(ctx context.Context, resolver, name, value string) (bool, error) {
+func hasTXT(ctx context.Context, resolver, name string, values []string) (bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, resolver+"?type=TXT&name="+url.QueryEscape(name), nil)
 	if err != nil {
 		return false, err
@@ -258,18 +311,25 @@ func hasTXT(ctx context.Context, resolver, name, value string) (bool, error) {
 	defer resp.Body.Close()
 	var r struct {
 		Answer []struct {
+			Type int    `json:"type"`
 			Data string `json:"data"`
 		} `json:"Answer"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&r); err != nil {
 		return false, err
 	}
+	found := make(map[string]bool)
 	for _, a := range r.Answer {
-		if strings.Trim(a.Data, `"`) == value {
-			return true, nil
+		if a.Type == 16 {
+			found[strings.Trim(a.Data, `"`)] = true
 		}
 	}
-	return false, nil
+	for _, value := range values {
+		if !found[value] {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func loadOrCreateKey(path string) (crypto.Signer, error) {

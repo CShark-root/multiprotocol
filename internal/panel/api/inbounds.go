@@ -34,6 +34,8 @@ type inboundDTO struct {
 	Fingerprint     string `json:"fingerprint,omitempty"`
 	PublicKey       string `json:"publicKey,omitempty"`
 	ShortID         string `json:"shortId,omitempty"`
+	SplitHost       string `json:"splitHost,omitempty"`
+	SplitActive     bool   `json:"splitActive,omitempty"`
 	XHTTPPath       string `json:"xhttpPath,omitempty"`
 	XHTTPMode       string `json:"xhttpMode,omitempty"`
 	GRPCServiceName string `json:"grpcServiceName,omitempty"`
@@ -61,6 +63,7 @@ type inboundInputDTO struct {
 	Target          string `json:"target"`
 	ServerName      string `json:"serverName"`
 	Fingerprint     string `json:"fingerprint"`
+	SplitHost       string `json:"splitHost"`
 	XHTTPPath       string `json:"xhttpPath"`
 	XHTTPMode       string `json:"xhttpMode"`
 	GRPCServiceName string `json:"grpcServiceName"`
@@ -95,6 +98,9 @@ func toInboundDTO(ib store.Inbound) inboundDTO {
 	}
 	if x := ib.Settings.XHTTP; x != nil {
 		d.XHTTPPath, d.XHTTPMode = x.Path, x.Mode
+		if t := ib.Settings.SplitHTTP; t != nil {
+			d.SplitHost, d.SplitActive = t.SNI, t.DomainCert
+		}
 	}
 	if g := ib.Settings.GRPC; g != nil {
 		d.GRPCServiceName = g.ServiceName
@@ -133,7 +139,7 @@ func (in inboundInputDTO) toInput() service.InboundInput {
 		Remark: in.Remark, Protocol: in.Protocol, Port: in.Port, Address: in.Address,
 		Enabled:   in.Enabled == nil || *in.Enabled,
 		Transport: in.Transport, Target: in.Target, ServerName: in.ServerName, Fingerprint: in.Fingerprint,
-		XHTTPPath: in.XHTTPPath, XHTTPMode: in.XHTTPMode, GRPCServiceName: in.GRPCServiceName, WSPath: in.WSPath,
+		SplitHost: in.SplitHost, XHTTPPath: in.XHTTPPath, XHTTPMode: in.XHTTPMode, GRPCServiceName: in.GRPCServiceName, WSPath: in.WSPath,
 		Obfs: in.Obfs, Masquerade: in.Masquerade, UpMbps: in.UpMbps, DownMbps: in.DownMbps,
 		HopPorts: in.HopPorts, HopInterval: in.HopInterval,
 		Expert: in.Expert,

@@ -81,6 +81,29 @@ func realityQuery(ib store.Inbound) url.Values {
 func VLESSLink(ib store.Inbound, u store.User, host string) string {
 	q := realityQuery(ib)
 	q.Set("encryption", "none")
+	if tls := ib.Settings.SplitHTTP; tls != nil && tls.DomainCert {
+		x := ib.Settings.XHTTP
+		reality := map[string]any{"serverName": q.Get("sni"), "fingerprint": q.Get("fp"), "publicKey": q.Get("pbk"), "shortId": q.Get("sid")}
+		if v := q.Get("spx"); v != "" {
+			reality["spiderX"] = v
+		}
+		if v := q.Get("pqv"); v != "" {
+			reality["mldsa65Verify"] = v
+		}
+		down := compile.XHTTPClientExtra(x)
+		if down == nil {
+			down = map[string]any{}
+		}
+		down["path"] = x.Path
+		extra := compile.XHTTPClientExtra(x)
+		if extra == nil {
+			extra = map[string]any{}
+		}
+		extra["downloadSettings"] = map[string]any{"address": ib.Address, "port": ib.Port, "network": "xhttp", "security": "reality", "realitySettings": reality, "xhttpSettings": down}
+		b, _ := json.Marshal(extra)
+		q = url.Values{"type": {"xhttp"}, "encryption": {"none"}, "security": {"tls"}, "sni": {tls.SNI}, "host": {tls.SNI}, "fp": {"chrome"}, "path": {x.Path}, "mode": {"packet-up"}, "extra": {string(b)}}
+		ib.Address = tls.SNI
+	}
 	if ib.Transport == "tcp" {
 		q.Set("flow", "xtls-rprx-vision")
 	}

@@ -210,8 +210,8 @@ func (b *Bot) mainScreen(ctx context.Context) (string, telegram.Keyboard) {
 	if b.d.Agent != nil {
 		h := b.d.Agent.Health(ctx)
 		sys := h.System
-		if sys.CPUs > 0 {
-			fmt.Fprintf(&sb, "Нагрузка %s %d%%\n", bar(loadPct(sys)), loadPct(sys))
+		if sys.CPUPercent != nil {
+			fmt.Fprintf(&sb, "CPU %s %d%%\n", bar(cpuPct(sys)), cpuPct(sys))
 		}
 		if sys.MemTotal > 0 {
 			fmt.Fprintf(&sb, "Память   %s %d%%\n", bar(memPct(sys)), memPct(sys))
@@ -256,10 +256,10 @@ func (b *Bot) mainScreen(ctx context.Context) (string, telegram.Keyboard) {
 	}
 	ops := []telegram.Button{}
 	if b.d.Inbounds != nil {
-		ops = append(ops, btn("Подключения", "ib:0"))
+		ops = append(ops, btn("🔌 Подключения", "ib:0"))
 	}
 	if b.d.Routing != nil {
-		ops = append(ops, btn("Маршруты", "rt:0"))
+		ops = append(ops, btn("🗺️ Маршруты", "rt:0"))
 	}
 	if len(ops) > 0 {
 		kb = append(kb, ops)
@@ -268,7 +268,7 @@ func (b *Bot) mainScreen(ctx context.Context) (string, telegram.Keyboard) {
 	if b.d.Amnezia != nil {
 		row = append([]telegram.Button{btn("🛡 Amnezia", "am")}, row...)
 	}
-	kb = append(kb, row, []telegram.Button{btn("Ошибки", "err:all"), btn("🔄 Обновить", "m")})
+	kb = append(kb, row, []telegram.Button{btn("⚠️ Ошибки", "err:all"), btn("🔄 Обновить", "m")})
 	return sb.String(), kb
 }
 
@@ -280,8 +280,8 @@ func nodeLine(n NodeStatus) string {
 		return "<b>" + esc(n.Name) + "</b> 🔴 нет связи с " + n.LastSeen.Local().Format("02.01 15:04")
 	}
 	line := "<b>" + esc(n.Name) + "</b> 🟢"
-	if n.Health != nil && n.Health.System.CPUs > 0 {
-		line += fmt.Sprintf(" нагрузка %d%%", loadPct(n.Health.System))
+	if n.Health != nil && n.Health.System.CPUPercent != nil {
+		line += fmt.Sprintf(" CPU %d%%", cpuPct(n.Health.System))
 	}
 	return line + fmt.Sprintf(" · онлайн %d", n.Users)
 }
@@ -488,8 +488,8 @@ func (b *Bot) serversScreen(ctx context.Context, page int) (string, telegram.Key
 
 func sysLine(sys agent.SystemInfo) string {
 	parts := []string{}
-	if sys.CPUs > 0 {
-		parts = append(parts, fmt.Sprintf("нагрузка %d%%", loadPct(sys)))
+	if sys.CPUPercent != nil {
+		parts = append(parts, fmt.Sprintf("CPU %d%%", cpuPct(sys)))
 	}
 	if sys.MemTotal > 0 {
 		parts = append(parts, fmt.Sprintf("память %d%%", memPct(sys)))

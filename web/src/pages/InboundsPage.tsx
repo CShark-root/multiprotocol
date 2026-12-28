@@ -171,6 +171,7 @@ export function InboundsPage() {
                     <div className="mt-1.5 flex flex-wrap gap-1.5">
                       <Badge tone="accent">{kindLabel(ib.protocol, ib.transport)}</Badge>
                       <Badge tone="muted">{t('inbounds.portLabel', { network: ib.network.toUpperCase(), port: ib.port })}</Badge>
+                      {ib.splitHost && <Badge tone={ib.splitActive ? 'accent' : 'warning'}>{ib.splitActive ? 'Split-XHTTP' : t('inbounds.splitInactive')}</Badge>}
                       {ib.obfs && <Badge tone="muted">salamander</Badge>}
                       {ib.protocol === 'vmess' && <Badge tone="warning">{t('inbounds.weak')}</Badge>}
                       {ib.testKit && <Badge tone="muted">{t('inbounds.testBadge')}</Badge>}
@@ -356,6 +357,7 @@ function InboundFacts({ ib, expanded = false }: { ib: Inbound; expanded?: boolea
     if (ib.core) facts.push([t('inbounds.core'), cores[ib.core]?.title ?? ib.core])
     if (!ib.nodeId) facts.push([t('inbounds.server'), t('servers.thisServer')])
     if (ib.xhttpPath) facts.push([t('inbounds.xhttpPath'), ib.xhttpPath])
+    if (ib.splitHost) facts.push(['Split-XHTTP', ib.splitActive ? ib.splitHost : t('inbounds.splitInactive')])
     if (ib.xhttpMode) facts.push([t('inbounds.xhttpMode'), ib.xhttpMode])
     if (ib.grpcServiceName) facts.push([t('inbounds.grpcServiceName'), ib.grpcServiceName])
     if (ib.wsPath) facts.push([t('inbounds.wsPath'), ib.wsPath])
@@ -402,6 +404,7 @@ function toInput(ib: Inbound): InboundInput {
     target: ib.target ?? '',
     serverName: ib.serverName,
     fingerprint: ib.fingerprint ?? 'chrome',
+    splitHost: ib.splitHost ?? '',
     xhttpPath: ib.xhttpPath ?? '',
     xhttpMode: ib.xhttpMode ?? 'auto',
     grpcServiceName: ib.grpcServiceName ?? '',
@@ -456,8 +459,11 @@ function InboundDialog({ inbound, onClose, onSaved }: { inbound: Inbound | null;
   const domainInfo = useQuery({ queryKey: ['domain'], queryFn: api.domain.get, staleTime: 60_000 })
   const nodes = useQuery({ queryKey: ['nodes'], queryFn: api.nodes.list, staleTime: 30_000 })
   // A trusted certificate is offered for TLS inbounds once the domain has one.
-  const domainName = domainInfo.data?.cert && !domainInfo.data.cert.staging ? domainInfo.data.cert.domain : ''
-  const [advanced, setAdvanced] = useState(false)
+  const domainName = domainInfo.data?.cert?.active && !domainInfo.data.cert.staging ? domainInfo.data.cert.domain : ''
+  const [advanced, setAdvanced] = useState(Boolean(inbound?.splitHost))
+  const splitAvailable = p === 'vless' && form.transport === 'xhttp' && !form.nodeId
+  const splitHost = splitAvailable ? form.splitHost?.trim().toLowerCase() || '' : ''
+  const managedCDN = splitHost && domainInfo.data?.provider === 'cloudflare' && domainInfo.data.domain === splitHost
   const [errors, setErrors] = useState<Record<string, string>>({})
   const set = <K extends keyof InboundInput>(k: K, v: InboundInput[K]) => setForm((f) => ({ ...f, [k]: v }))
   const [portText, setPortText] = useState<string | null>(null)
@@ -497,7 +503,20 @@ function InboundDialog({ inbound, onClose, onSaved }: { inbound: Inbound | null;
       setErrors({ port: t('inbounds.invalidPort') })
       return
     }
-    save.mutate({ ...form, remark: form.remark.trim() || kindLabel(p, form.transport), port: Number(port) })
+    if (splitHost) {
+      const problem: Record<string, string> = {}
+      if (!form.address.trim() || form.address.trim().toLowerCase() === splitHost) problem.address = t('inbounds.splitDirectHint')
+      if (!['auto', 'packet-up'].includes(form.xhttpMode)) problem.xhttpMode = t('inbounds.splitMode')
+      if (managedCDN && domainInfo.data?.proxied && ![443, 2053, 2083, 2087, 2096, 8443].includes(Number(port))) {
+        problem.port = t('inbounds.splitPort')
+      }
+      if (Object.keys(problem).length) {
+        setAdvanced(true)
+        setErrors(problem)
+        return
+      }
+    }
+    save.mutate({ ...form, splitHost, remark: form.remark.trim() || kindLabel(p, form.transport), port: Number(port) })
   }
 
   const num = (v: string) => Number(v.replace(/\D/g, '')) || 0
@@ -621,7 +640,7 @@ function InboundDialog({ inbound, onClose, onSaved }: { inbound: Inbound | null;
 
         {advanced && (
           <div className="space-y-4 rounded-xl bg-muted/50 p-4">
-            <Field label={t('inbounds.address')} hint={t('inbounds.addressHint', { host: suggest.data?.publicHost ?? '…' })} error={errors.address}>
+            <Field label={t(splitAvailable && form.splitHost ? 'inbounds.splitDirect' : 'inbounds.address')} hint={splitAvailable && form.splitHost ? t('inbounds.splitDirectHint') : t('inbounds.addressHint', { host: suggest.data?.publicHost ?? '…' })} error={errors.address}>
               {(id) => <Input id={id} value={form.address} onChange={(e) => set('address', e.target.value)} />}
             </Field>
 
@@ -704,6 +723,12 @@ function InboundDialog({ inbound, onClose, onSaved }: { inbound: Inbound | null;
                       )}
                     </Field>
                   </div>
+                )}
+                {splitAvailable && (
+                  <Field label={t('inbounds.splitHost')} hint={t(managedCDN && !domainInfo.data?.proxied ? 'inbounds.splitDNSOnly' : 'inbounds.splitHint')} error={errors.splitHost}>
+                    {id => <Input id={id} value={form.splitHost ?? ''} autoComplete="off" placeholder={domainName || 'upload.example.org'}
+                      onChange={e => set('splitHost', e.target.value)} />}
+                  </Field>
                 )}
                 {form.transport === 'grpc' && (
                   <Field label={t('inbounds.grpcServiceName')} hint={t('inbounds.grpcServiceNameHint')} error={errors.grpcServiceName}>

@@ -33,6 +33,7 @@ import (
 	"panel/internal/agent/core"
 	"panel/internal/nethelper"
 	"panel/internal/nodeproto"
+	"panel/internal/panel/localdns"
 	"panel/internal/panel/service"
 	"panel/internal/shared/version"
 )
@@ -131,13 +132,14 @@ func httpClient(c Config) (*http.Client, error) {
 }
 
 type Agent struct {
-	dataDir string
-	cfg     Config
-	agent   *agent.Agent
-	speeds  service.SpeedSetter
-	limits  []nethelper.SpeedLimit
-	client  *http.Client
-	log     *slog.Logger
+	resolver localdns.Server
+	dataDir  string
+	cfg      Config
+	agent    *agent.Agent
+	speeds   service.SpeedSetter
+	limits   []nethelper.SpeedLimit
+	client   *http.Client
+	log      *slog.Logger
 
 	commandAck string
 	geoVersion uint64
@@ -185,6 +187,7 @@ func PickXrayAPI(dataDir string, cfg *Config) error {
 
 // Run ходит к панели, пока не отменят ctx.
 func (a *Agent) Run(ctx context.Context) {
+	defer a.resolver.Close()
 	fresh := true
 	var batch trafficBatch
 	persisted := a.load("traffic", &batch)
@@ -219,7 +222,7 @@ func (a *Agent) Run(ctx context.Context) {
 		}
 		online, onlineErr := a.agent.Online(ctx)
 		req := nodeproto.SyncRequest{
-			AgentVersion: version.Version, Health: a.agent.Health(ctx), Online: online,
+			LocalDNS: true, AgentVersion: version.Version, Health: a.agent.Health(ctx), Online: online,
 			OnlinePartial: onlineErr != nil,
 			Traffic:       batch.Traffic, TrafficID: batch.ID, CommandReceipts: true, CommandAck: a.commandAck,
 			XrayAPI: a.cfg.XrayAPI, Applied: a.applied, ApplyError: a.applyErr, Files: a.localSums(), Fresh: fresh,
@@ -308,7 +311,13 @@ func (a *Agent) handle(ctx context.Context, resp nodeproto.SyncResponse) {
 		a.geoVersion++
 	}
 	if resp.Configs != nil {
-		err := a.agent.Apply(core.WithGeoVersion(ctx, a.geoVersion), agent.NodeState{Configs: resp.Configs})
+		configs, err := a.dnsConfigs(resp.Configs)
+		if err == nil {
+			err = a.agent.Apply(core.WithGeoVersion(ctx, a.geoVersion), agent.NodeState{Configs: configs})
+		}
+		if err == nil && resp.Configs["localdns"] == nil {
+			a.resolver.Close()
+		}
 		a.limits = resp.Limits
 		a.applied, a.applyErr = "", ""
 		if err != nil {

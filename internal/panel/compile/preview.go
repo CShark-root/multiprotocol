@@ -225,6 +225,13 @@ func (rt Routing) previewDNS(domain, core string) (string, string) {
 			}
 		}
 	}
+	if rt.DNS.Local {
+		mode := "local"
+		if rule := rt.DNS.ManualRule(domain); rule != "" {
+			mode = rule
+		}
+		return strings.Join(append([]string{rt.DNS.Upstream}, rt.DNS.Resolvers...), " + "), mode
+	}
 	if rt.DNS.Upstream == "custom" {
 		return rt.DNS.Custom, "main"
 	}

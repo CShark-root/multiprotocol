@@ -76,6 +76,19 @@ multipass exec panel-vm -- sudo -u panel panel show-url -data-dir /var/lib/panel
 Что прислать, если что-то не так: текст баннера на странице «Подключения» и вывод
 `multipass exec panel-vm -- sudo journalctl -u panel -n 100 --no-pager`.
 
+## Проверка DNS через клиентские ядра
+
+На Linux укажите абсолютные пути к исполняемым файлам. Рядом с Xray должен лежать файл `geoip.dat`.
+
+```bash
+PANEL_TEST_XRAY=/usr/local/lib/panel/xray/xray \
+PANEL_TEST_SINGBOX=/usr/local/lib/panel/sing-box/sing-box \
+PANEL_TEST_MIHOMO=/opt/mihomo/mihomo \
+go test -count=1 -v -run '^TestClientDNSLoopback$' ./internal/panel/localdns
+```
+
+Тест поднимает временные процессы на loopback. Вместо TUN он подключается через SOCKS к виртуальным IP, которые выдали sing-box и Mihomo. Через WireGuard и MASQUE H2/H3 тест отправляет DNS-запросы внутри туннеля. Для каждого варианта проверяются разрешённый домен, блокировка и повторное подключение. Ответы вышестоящего DNS моделируются локально. Настройки панели и системные маршруты остаются без изменений.
+
 ## Ручной вариант: Hyper-V Manager
 
 Если Multipass не подходит: скачать `ubuntu-22.04.x-live-server-amd64.iso` с <https://releases.ubuntu.com/22.04/>, затем в PowerShell от администратора `.\scripts\vm\create-vm.ps1 -IsoPath <путь к iso>`. Пройти установщик (обязательно **Install OpenSSH server**), настроить вход по ключу и ставить панель через `.\scripts\vm\deploy.ps1 -Target user@IP`.

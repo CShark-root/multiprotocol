@@ -17,6 +17,7 @@ const Path = "/node-api/v1"
 const MaxWait = 25
 
 type SyncRequest struct {
+	LocalDNS        bool                         `json:"localDns,omitempty"`
 	OnlinePartial   bool                         `json:"onlinePartial,omitempty"`
 	CommandReceipts bool                         `json:"commandReceipts,omitempty"`
 	CommandAck      string                       `json:"commandAck,omitempty"`

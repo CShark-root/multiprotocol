@@ -11,7 +11,7 @@ import (
 )
 
 func readSystemInfo() SystemInfo {
-	info := SystemInfo{CPUs: runtime.NumCPU()}
+	info := SystemInfo{CPUs: runtime.NumCPU(), CPUPercent: cpuPercent()}
 	if b, err := os.ReadFile("/proc/uptime"); err == nil {
 		var up float64
 		fmt.Sscanf(string(b), "%f", &up)

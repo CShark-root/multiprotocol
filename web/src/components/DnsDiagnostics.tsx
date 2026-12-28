@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ChevronDown } from 'lucide-react'
 import { api, ApiError, type DnsCheck } from '@/lib/api'
 import { Button, Field, Input, Select } from './ui'
 
@@ -8,7 +7,6 @@ type Entry = DnsCheck & { time: Date }
 
 export function DnsDiagnostics() {
   const { t, i18n } = useTranslation()
-  const [open, setOpen] = useState(false)
   const [domain, setDomain] = useState('')
   const [type, setType] = useState<DnsCheck['type']>('A')
   const [history, setHistory] = useState<Entry[]>([])
@@ -51,12 +49,8 @@ export function DnsDiagnostics() {
   }
 
   return (
-    <div className="mt-4">
-      <Button variant="secondary" size="sm" aria-expanded={open} onClick={() => setOpen(v => !v)}>
-        {t('dnsCheck.title')}
-        <ChevronDown aria-hidden className={open ? 'size-4 rotate-180' : 'size-4'} />
-      </Button>
-      {open && (
+    <section className="mt-4 border-t pt-4">
+      <h3 className="text-sm font-medium">{t('dnsCheck.title')}</h3>
         <div className="mt-3 space-y-3">
           <p className="text-sm text-muted-foreground">{t('dnsCheck.hint')}</p>
           <form onSubmit={check} className="flex flex-wrap items-end gap-3">
@@ -98,7 +92,6 @@ export function DnsDiagnostics() {
             </div>
           )}
         </div>
-      )}
-    </div>
+    </section>
   )
 }

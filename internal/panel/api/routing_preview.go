@@ -96,7 +96,11 @@ func (s *server) previewRouting(w http.ResponseWriter, r *http.Request) {
 	simulate := func(st routing.Settings) compile.Preview {
 		rt := s.Routing.PreviewRouting(st)
 		if q.Node != 0 {
+			dns := rt.DNS
 			rt = rt.ForNode()
+			if s.Nodes != nil && s.Nodes.SupportsDNS(q.Node) {
+				rt.DNS = dns
+			}
 		}
 		rt = rt.ForServer(self, hosts[self], func(id string) string { return hosts[id] })
 		out := rt.PreviewRoute(q, limited)

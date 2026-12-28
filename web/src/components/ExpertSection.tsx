@@ -8,7 +8,7 @@ import { Field, Input, Select, Switch } from './ui'
 // Fields of the main and "advanced" parts of the wizard, not of this section.
 const mainFields = [
   'form', 'remark', 'port', 'target', 'masquerade', 'transport', 'protocol', 'address', 'serverName',
-  'fingerprint', 'xhttpPath', 'xhttpMode', 'grpcServiceName', 'wsPath', 'upMbps', 'downMbps',
+  'fingerprint', 'splitHost', 'nodeId', 'hopInterval', 'hopPorts', 'xhttpPath', 'xhttpMode', 'grpcServiceName', 'wsPath', 'upMbps', 'downMbps',
 ]
 
 const defaultSniffing ={ enabled: true, destOverride: ['http', 'tls', 'quic'], metadataOnly: false, routeOnly: true }

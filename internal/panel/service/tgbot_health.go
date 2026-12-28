@@ -127,7 +127,7 @@ func (b *Bot) errorsScreen(ctx context.Context, arg string) (string, telegram.Ke
 	kb := telegram.Keyboard{
 		{btn("Xray", "err:xray"), btn("Hysteria", "err:hysteria"), btn("sing-box", "err:singbox")},
 		{btn("Панель", "err:panel"), btn("Все", "err:all"), btn("Обновить", "err:"+arg)},
-		{btn("Маршруты", "rt:0"), btn("Серверы", "sv"), btn("Меню", "m")},
+		{btn("🗺️ Маршруты", "rt:0"), btn("🌍 Серверы", "sv"), btn("Меню", "m")},
 	}
 	entries, err := b.d.Store.QueryLogs(ctx, store.LogFilter{MinLevel: "warn", Source: source, Limit: 100})
 	if err != nil {

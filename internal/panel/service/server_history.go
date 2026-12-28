@@ -18,6 +18,9 @@ func usagePercentage(total, free uint64) *float64 {
 
 func serverSample(id int64, sys agent.SystemInfo) store.ServerSample {
 	sample := store.ServerSample{NodeID: id, Uptime: max(sys.UptimeSeconds, 0)}
+	if sys.CPUPercent != nil && *sys.CPUPercent >= 0 && *sys.CPUPercent <= 100 {
+		sample.CPU = sys.CPUPercent
+	}
 	sample.Memory = usagePercentage(sys.MemTotal, sys.MemAvailable)
 	sample.Disk = usagePercentage(sys.DiskTotal, sys.DiskFree)
 	if sys.CPUs > 0 && sys.Load1 >= 0 && sys.MemTotal > 0 {

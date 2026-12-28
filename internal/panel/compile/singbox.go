@@ -163,6 +163,9 @@ func singboxDNS(d routing.DNSSettings) (server map[string]any, strategy string) 
 	case routing.PreferIPv4:
 		strategy = "prefer_ipv4"
 	}
+	if d.LocalPort > 0 {
+		return map[string]any{"type": "tcp", "tag": "dns", "server": "127.0.0.1", "server_port": d.LocalPort}, strategy
+	}
 	srv, ok := d.Server()
 	switch {
 	case !ok:
@@ -394,7 +397,7 @@ func singboxDNSConfig(rt Routing) (map[string]any, string) {
 	if len(rules) > 0 {
 		cfg["rules"] = rules
 	}
-	if rt.DNS.DisableCache {
+	if rt.DNS.DisableCache || rt.DNS.LocalPort > 0 {
 		cfg["disable_cache"] = true
 	}
 	if rt.DNS.ClientIP != "" {

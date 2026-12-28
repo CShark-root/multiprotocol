@@ -5,7 +5,7 @@ import { useTranslation } from 'react-i18next'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowUpCircle, CreditCard, Info, KeyRound, Pencil, Plus, RefreshCw, Server, Trash2 } from 'lucide-react'
 import { ApiError, api, extras, type ServerBilling, type ServerNode, type SystemInfo } from '@/lib/api'
-import { formatBitrate, formatBytes, formatDuration, loadPercent } from '@/lib/utils'
+import { formatBitrate, formatBytes, formatDuration, formatCPU } from '@/lib/utils'
 import { Badge, Button, Card, Dialog, EmptyState, Field, Input, PageHeader } from '@/components/ui'
 import { CopyButton } from '@/components/share'
 import { HistoryButton } from '@/components/ServerHistory'
@@ -97,7 +97,7 @@ function Facts({ h }: { h: NonNullable<SystemInfo['localAgent']> }) {
       <div className="mt-4 grid grid-cols-2 gap-3 text-sm sm:grid-cols-4">
         <Fact
           label={t('servers.load')}
-          value={s.cpus ? `${loadPercent(s.load1, s.cpus)}%` : '—'}
+          value={formatCPU(s?.cpuPercent)}
           sub={s.cpus ? t('servers.loadSub', { load: s.load1.toFixed(2), cpus: s.cpus }) : undefined}
         />
         <Fact

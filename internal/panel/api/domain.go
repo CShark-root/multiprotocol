@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -11,6 +12,7 @@ import (
 )
 
 type certDTO struct {
+	Wildcard bool      `json:"wildcard"`
 	Active   bool      `json:"active"`
 	Domain   string    `json:"domain"`
 	NotAfter time.Time `json:"notAfter"`
@@ -19,6 +21,10 @@ type certDTO struct {
 }
 
 type domainDTO struct {
+	Provider   string               `json:"provider"`
+	ZoneID     string               `json:"zoneId"`
+	Proxied    bool                 `json:"proxied"`
+	Wildcard   bool                 `json:"wildcard"`
 	Name       string               `json:"name"`
 	Domain     string               `json:"domain"`
 	HasToken   bool                 `json:"hasToken"`
@@ -37,11 +43,11 @@ func (s *server) domainDTO(r *http.Request) (domainDTO, error) {
 		return domainDTO{}, err
 	}
 	out := domainDTO{
-		Name: d.Name, Domain: d.Domain(), HasToken: d.Token != "", IPMode: d.IPMode, IP: d.IP, Staging: d.Staging,
+		Provider: d.Provider, ZoneID: d.ZoneID, Proxied: d.Proxied, Wildcard: d.Wildcard, Name: d.Name, Domain: d.Domain(), HasToken: d.Token != "", IPMode: d.IPMode, IP: d.IP, Staging: d.Staging,
 		Status: s.Domains.Status(r.Context()), PublicHost: s.PublicHost, Terms: domain.TermsURL,
 	}
 	if c := s.Domains.Cert(); c != nil {
-		out.Cert = &certDTO{Active: s.Domains.CertFor(d.Domain()) == c, Domain: c.Domain, NotAfter: c.NotAfter, Issuer: c.Issuer, Staging: isStaging(c.Issuer)}
+		out.Cert = &certDTO{Wildcard: c.Wildcard, Active: s.Domains.CertFor(d.Domain()) == c, Domain: c.Domain, NotAfter: c.NotAfter, Issuer: c.Issuer, Staging: isStaging(c.Issuer)}
 	}
 	return out, nil
 }
@@ -62,17 +68,22 @@ func (s *server) getDomain(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) saveDomain(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Name    string `json:"name"`
-		Token   string `json:"token"`
-		IPMode  string `json:"ipMode"`
-		IP      string `json:"ip"`
-		Staging bool   `json:"staging"`
+		Provider string `json:"provider"`
+		ZoneID   string `json:"zoneId"`
+		Proxied  bool   `json:"proxied"`
+		Wildcard bool   `json:"wildcard"`
+		Adopt    bool   `json:"adopt"`
+		Name     string `json:"name"`
+		Token    string `json:"token"`
+		IPMode   string `json:"ipMode"`
+		IP       string `json:"ip"`
+		Staging  bool   `json:"staging"`
 	}
 	if !decodeJSON(w, r, &in) {
 		return
 	}
 	if _, err := s.Domains.Save(r.Context(), adminFrom(r.Context()).ID, service.DomainSettings{
-		Name: in.Name, Token: in.Token, IPMode: in.IPMode, IP: in.IP, Staging: in.Staging,
+		Provider: in.Provider, ZoneID: in.ZoneID, Proxied: in.Proxied, Wildcard: in.Wildcard, Adopt: in.Adopt, Name: in.Name, Token: in.Token, IPMode: in.IPMode, IP: in.IP, Staging: in.Staging,
 	}); err != nil {
 		s.handleError(w, r, err)
 		return
@@ -83,20 +94,17 @@ func (s *server) saveDomain(w http.ResponseWriter, r *http.Request) {
 // issueCert starts issuance in the background (DNS propagation takes a
 // minute or two, longer than a request may run); the UI polls getDomain.
 func (s *server) issueCert(w http.ResponseWriter, r *http.Request) {
-	d, err := s.Domains.Get(r.Context())
+	task, err := s.Domains.PrepareIssue(r.Context(), adminFrom(r.Context()).ID)
+	if errors.Is(err, service.ErrNoDomain) {
+		writeError(w, http.StatusConflict, "no_domain", err.Error())
+		return
+	}
 	if err != nil {
 		s.handleError(w, r, err)
 		return
 	}
-	if d.Name == "" || d.Token == "" {
-		writeError(w, http.StatusConflict, "no_domain", service.ErrNoDomain.Error())
-		return
-	}
-	admin := adminFrom(r.Context()).ID
 	s.RunTask(func(parent context.Context) {
-		ctx, cancel := context.WithTimeout(parent, 10*time.Minute)
-		defer cancel()
-		if _, err := s.Domains.Issue(ctx, admin); err != nil {
+		if err := task(parent); err != nil {
 			s.Logger.Warn("certificate issuance failed", "err", err)
 		}
 	})

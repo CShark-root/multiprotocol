@@ -85,7 +85,7 @@ func TestNodeAPIChangeInvalidatesDesired(t *testing.T) {
 	}
 	const old = "127.0.0.1:1001"
 	const next = "127.0.0.1:1002"
-	publish := func(api string) { n.SetDesired(node.ID, api, map[string][]byte{"xray": []byte(api)}, nil, nil) }
+	publish := func(api string) { n.SetDesired(node.ID, api, false, map[string][]byte{"xray": []byte(api)}, nil, nil) }
 	poll(old, "", "")
 	publish(old)
 	if got := poll(next, "", ""); got.Configs != nil || got.Hash != "" {
@@ -109,5 +109,25 @@ func TestNodeAPIChangeInvalidatesDesired(t *testing.T) {
 	}
 	if list[0].Health == nil || list[0].Health.Cores == nil {
 		t.Fatal("missing core metrics must serialize as an empty list")
+	}
+	for _, dns := range []bool{true, false} {
+		req := nodeproto.SyncRequest{Fresh: true, XrayAPI: next, LocalDNS: dns}
+		if got, err := n.Sync(ctx, token, req); err != nil || got.Configs != nil || got.Hash != "" {
+			t.Fatal("stale config on DNS capability change", got, err)
+		}
+		config := func(enabled bool) map[string][]byte {
+			m := map[string][]byte{"xray": []byte("legacy")}
+			if enabled {
+				m["localdns"] = []byte("{}")
+				m["xray"] = []byte("resolver")
+			}
+			return m
+		}
+		n.SetDesired(node.ID, next, dns, config(dns), nil, nil)
+		n.SetDesired(node.ID, next, !dns, config(!dns), nil, nil)
+		got, err := n.Sync(ctx, token, req)
+		if err != nil || (got.Configs["localdns"] != nil) != dns || string(got.Configs["xray"]) != string(config(dns)["xray"]) {
+			t.Fatal("late config after agent upgrade or downgrade", got, err)
+		}
 	}
 }

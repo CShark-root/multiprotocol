@@ -19,6 +19,10 @@ import (
 //
 // Xray REALITY requires a client with the SagerNet/sing-box#4520 fix.
 func SingBoxConfig(inbounds []store.Inbound, u store.User, host, client string) ([]byte, error) {
+	return SingBoxProfile(inbounds, u, host, client, false)
+}
+
+func SingBoxProfile(inbounds []store.Inbound, u store.User, host, client string, fakeIP bool) ([]byte, error) {
 	var outbounds []any
 	var tags []string
 	used := profileNames{"direct": true, "auto": true, "proxy": true, "tun-in": true}
@@ -75,6 +79,17 @@ func SingBoxConfig(inbounds []store.Inbound, u store.User, host, client string) 
 		},
 	}
 	clientRouting(cfg, client)
+	if fakeIP && client == routing.ClientAll {
+		// Send hostnames through the proxy. The tunnel endpoint itself still
+		// resolves through dns-local, avoiding a bootstrap loop.
+		d := cfg["dns"].(map[string]any)
+		d["servers"] = append(d["servers"].([]any), map[string]any{"type": "fakeip", "tag": "dns-fake", "inet4_range": "198.18.0.0/15", "inet6_range": "fc00::/18"})
+		d["rules"] = []any{
+			map[string]any{"query_type": []string{"A", "AAAA"}, "action": "route", "server": "dns-fake"},
+			map[string]any{"query_type": []string{"HTTPS", "SVCB"}, "action": "predefined", "rcode": "NOERROR"},
+		}
+
+	}
 	return json.MarshalIndent(cfg, "", "  ")
 }
 

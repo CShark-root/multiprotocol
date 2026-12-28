@@ -247,16 +247,27 @@ export function useSavedTab<T extends string>(key: string, tabs: readonly T[]): 
 
 export function Tabs<T extends string>({ tabs, value, onChange, label }: { tabs: readonly T[]; value: T; onChange: (v: T) => void; label: (v: T) => ReactNode }) {
   return (
-    <div role="tablist" className="mb-5 flex gap-1 overflow-x-auto rounded-2xl border bg-card p-1">
+    <div role="tablist" className="mb-5 flex flex-wrap gap-1 rounded-2xl border bg-card p-1">
       {tabs.map((v) => (
         <button
           key={v}
           role="tab"
           type="button"
           aria-selected={value === v}
+          tabIndex={value === v ? 0 : -1}
+          onKeyDown={(e) => {
+            const index = tabs.indexOf(v)
+            const next = e.key === 'Home' ? 0 : e.key === 'End' ? tabs.length - 1
+              : e.key === 'ArrowRight' ? (index + 1) % tabs.length
+              : e.key === 'ArrowLeft' ? (index + tabs.length - 1) % tabs.length : -1
+            if (next < 0) return
+            e.preventDefault()
+            e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus()
+            onChange(tabs[next])
+          }}
           onClick={() => onChange(v)}
           className={cn(
-            'flex-1 whitespace-nowrap rounded-xl px-3 py-2 text-sm transition',
+            'grow basis-auto rounded-xl px-3 py-2 text-sm transition',
             value === v ? 'bg-accent font-medium text-accent-foreground' : 'text-muted-foreground hover:text-foreground',
           )}
         >

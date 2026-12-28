@@ -40,11 +40,12 @@ const (
 const nodeOffline = 2 * time.Minute
 
 type nodeState struct {
-	hash    string
-	configs map[string][]byte
-	limits  []nethelper.SpeedLimit
-	files   map[string]string // путь относительно dataDir → sha256
-	ready   bool              // желаемое состояние уже собрано
+	localDNS bool
+	hash     string
+	configs  map[string][]byte
+	limits   []nethelper.SpeedLimit
+	files    map[string]string // путь относительно dataDir → sha256
+	ready    bool              // желаемое состояние уже собрано
 
 	rates         map[string]UserRate
 	rateSampleAt  time.Time
@@ -204,7 +205,7 @@ func (n *Nodes) Authenticate(ctx context.Context, token string) (store.Node, err
 
 // SetDesired задаёт состояние узла: конфиги ядер и файлы (абсолютные пути
 // внутри dataDir), которые ему нужны.
-func (n *Nodes) SetDesired(id int64, api string, configs map[string][]byte, files []string, limits []nethelper.SpeedLimit) {
+func (n *Nodes) SetDesired(id int64, api string, supportsDNS bool, configs map[string][]byte, files []string, limits []nethelper.SpeedLimit) {
 	sums := map[string]string{}
 	for _, abs := range files {
 		rel, err := filepath.Rel(n.dataDir, abs)
@@ -229,9 +230,9 @@ func (n *Nodes) SetDesired(id int64, api string, configs map[string][]byte, file
 	hash := hex.EncodeToString(h.Sum(nil))[:16]
 	n.mu.Lock()
 	s := n.states[id]
-	if s == nil || s.xrayAPI != api {
+	if s == nil || s.xrayAPI != api || s.localDNS != supportsDNS || (!supportsDNS && configs["localdns"] != nil) {
 		n.mu.Unlock()
-		return // node disappeared or changed API during compilation
+		return // node disappeared or changed capabilities during compilation
 	}
 	changed := !s.ready || s.hash != hash
 	s.hash, s.configs, s.limits, s.files, s.ready = hash, configs, limits, sums, true
@@ -286,11 +287,32 @@ func (n *Nodes) FilePath(id int64, rel string) (string, bool) {
 }
 
 // XrayAPI — адрес API Xray, который сообщил узел ("" — ещё не приходил).
+func (n *Nodes) SupportsDNS(id int64) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.states[id] != nil && n.states[id].localDNS
+}
 func (n *Nodes) XrayAPI(id int64) string {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if s := n.states[id]; s != nil {
 		return s.xrayAPI
+	}
+	return ""
+}
+
+// Only use a fresh report from the node that actually hosts the inbound.
+func (n *Nodes) XrayVersion(id int64) string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	s := n.states[id]
+	if s == nil || n.now().Sub(s.seen) > nodeOffline {
+		return ""
+	}
+	for _, c := range s.health.Cores {
+		if c.Name == "xray" && c.Running {
+			return c.Version
+		}
 	}
 	return ""
 }
@@ -324,7 +346,8 @@ func (n *Nodes) Sync(ctx context.Context, token string, req nodeproto.SyncReques
 		s.onlinePartial = req.OnlinePartial
 	}
 	s.health, s.version, s.applied, s.applyErr = req.Health, req.AgentVersion, req.Applied, req.ApplyError
-	newAPI := req.XrayAPI != s.xrayAPI
+	newAPI := req.XrayAPI != s.xrayAPI || req.LocalDNS != s.localDNS
+	s.localDNS = req.LocalDNS
 	if newAPI {
 		s.ready = false
 		s.hash, s.configs, s.files, s.limits = "", nil, nil, nil
@@ -359,7 +382,7 @@ func (n *Nodes) Sync(ctx context.Context, token string, req nodeproto.SyncReques
 			n.mu.Unlock()
 			return nodeproto.SyncResponse{}, store.ErrNotFound
 		}
-		if s.xrayAPI != req.XrayAPI {
+		if s.xrayAPI != req.XrayAPI || s.localDNS != req.LocalDNS {
 			n.mu.Unlock()
 			return nodeproto.SyncResponse{}, nil
 		}

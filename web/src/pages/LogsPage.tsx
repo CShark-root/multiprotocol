@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useInfiniteQuery } from '@tanstack/react-query'
+import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { AlertTriangle, ChevronDown, CircleCheck, Info, Pause, Play, Search, ShieldAlert } from 'lucide-react'
 import { api, logStreamUrl, type AuditRecord, type LogEntry, type LogFilter, type PanelEvent } from '@/lib/api'
 import { cn, formatBytes } from '@/lib/utils'
 import { indexLogHistory } from '@/lib/logRows'
-import { Badge, Button, Card, EmptyState, Input, PageHeader, Select } from '@/components/ui'
+import { Badge, Button, Card, EmptyState, Input, PageHeader, Select, Tabs } from '@/components/ui'
 
 type Tab = 'system' | 'events' | 'audit'
 
@@ -16,20 +16,7 @@ export function LogsPage() {
   return (
     <>
       <PageHeader title={t('logs.title')} subtitle={t('logs.subtitle')} />
-      <div className="mb-4 inline-flex rounded-xl bg-muted p-1">
-        {(['system', 'events', 'audit'] as Tab[]).map((k) => (
-          <button
-            key={k}
-            onClick={() => setTab(k)}
-            className={cn(
-              'cursor-pointer rounded-lg px-4 py-1.5 text-sm font-medium transition',
-              tab === k ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground',
-            )}
-          >
-            {t(`logs.tabs.${k}`)}
-          </button>
-        ))}
-      </div>
+      <Tabs tabs={['system', 'events', 'audit'] as const} value={tab} onChange={setTab} label={k => t('logs.tabs.' + k)} />
       {tab === 'system' && <SystemLogs />}
       {tab === 'events' && <EventsList />}
       {tab === 'audit' && <AuditList />}
@@ -58,33 +45,44 @@ const MAX_LIVE = 500
 function useJournal<T extends { id: number }>(
   key: readonly unknown[],
   load: (before: number, limit: number) => Promise<T[]>,
-  size = 100,
+  size = 25,
 ) {
   const { t } = useTranslation()
-  const q = useInfiniteQuery({
-    queryKey: key,
-    initialPageParam: 0,
-    queryFn: ({ pageParam }) => load(pageParam, size + 1),
-    getNextPageParam: (last) => last.length > size ? last[size - 1].id : undefined,
-    refetchInterval: key[0] === 'events' ? 15_000 : false,
-    refetchOnWindowFocus: key[0] !== 'logs',
+  const scope = JSON.stringify(key)
+  const [cursor, setCursor] = useState({ scope, before: 0, back: [] as number[] })
+  // Reset the stored cursor too, so switching A → B → A cannot reopen A's archive.
+  if (cursor.scope !== scope) setCursor({ scope, before: 0, back: [] })
+  const { before, back } = cursor.scope === scope ? cursor : { before: 0, back: [] }
+  // Keep only the displayed page. A changed filter always starts at the newest entry.
+  const q = useQuery({
+    queryKey: [...key, before],
+    queryFn: () => load(before, size + 1),
+    gcTime: 0,
+    refetchInterval: !before && key[0] === 'events' ? 15_000 : false,
+    refetchOnWindowFocus: !before && key[0] !== 'logs',
   })
-  const rows = useMemo(() => q.data?.pages.flatMap((page) => page.slice(0, size)) ?? [], [q.data, size])
-  const loadMore = () => q.fetchNextPage({ cancelRefetch: false })
+  const rows = useMemo(() => q.data?.slice(0, size) ?? [], [q.data, size])
+  const hasOlder = (q.data?.length ?? 0) > size
+  const go = (id: number, previous: number[]) => {
+    setCursor({ scope, before: id, back: previous })
+    window.scrollTo(0, 0)
+  }
   const status = q.isError ? (
     <div role="alert" className="flex items-center gap-3 p-3 text-sm text-destructive">
       {t('common.error')}
-      <Button size="sm" variant="secondary" disabled={q.isFetching} onClick={() => q.isFetchNextPageError ? loadMore() : q.refetch()}>{t('common.retry')}</Button>
+      <Button size="sm" variant="secondary" disabled={q.isFetching} onClick={() => q.refetch()}>{t('common.retry')}</Button>
     </div>
   ) : q.isPending ? <p role="status" className="p-3 text-sm">{t('common.loading')}</p> : null
-  const more = q.hasNextPage && !q.isFetchNextPageError && (
-    <div className="p-3 text-center">
-      <Button variant="ghost" size="sm" disabled={q.isFetching} onClick={loadMore}>
-        {t(q.isFetchingNextPage ? 'common.loading' : 'logs.older')}
-      </Button>
+  const more = (hasOlder || before > 0) && (
+    <div className="flex flex-wrap items-center justify-center gap-2 border-t p-3">
+      {before > 0 && <Button variant="secondary" size="sm" onClick={() => go(0, [])}>{t('logs.latest')}</Button>}
+      {!!back.at(-1) && <Button variant="ghost" size="sm" onClick={() => go(back.at(-1)!, back.slice(0, -1))}>{t('logs.newer')}</Button>}
+      {hasOlder && <Button variant="ghost" size="sm" disabled={q.isFetching} onClick={() => go(rows[size - 1].id, [...back, before].slice(-100))}>
+        {t('logs.older')}
+      </Button>}
     </div>
   )
-  return { rows, status, more, refetch: q.refetch, fetching: q.isFetching, hasOlder: q.hasNextPage }
+  return { rows, status, more, refetch: q.refetch, fetching: q.isFetching, hasOlder, before }
 }
 
 function SystemLogs() {
@@ -107,10 +105,11 @@ function SystemLogs() {
   }, [search])
 
   const filter: LogFilter = useMemo(() => ({ source, level, q }), [source, level, q])
-  const history = useJournal(['logs', filter], (before, limit) => api.logs({ ...filter, before }, limit), 300)
+  const history = useJournal(['logs', filter], (before, limit) => api.logs({ ...filter, before }, limit), 100)
 
-  useEffect(() => setLive([]), [filter])
+  useEffect(() => setLive([]), [filter, history.before])
   useEffect(() => {
+    if (history.before) return
     setStream('waiting')
     const es = new EventSource(logStreamUrl(filter))
     es.onopen = () => setStream('live')
@@ -124,18 +123,17 @@ function SystemLogs() {
       es.onmessage = es.onopen = es.onerror = null
       es.close()
     }
-  }, [filter, attempt])
+  }, [filter, attempt, history.before])
 
   // Reconcile on every successful open (including automatic SSE reconnects),
   // and after resuming. The journal writer commits its batch once a second.
   const { refetch, fetching } = history
-  const active = !paused && stream === 'live'
+  const active = !history.before && !paused && stream === 'live'
   const needsRefresh = useRef(false)
   useEffect(() => {
     needsRefresh.current = active
   }, [active, filter, attempt])
   useEffect(() => {
-    // A refetch during fetchNextPage would just reuse the older-page request.
     // Consume this reconnect once, after any in-flight page finishes.
     if (!active || fetching || !needsRefresh.current) return
     const timer = setTimeout(() => {
@@ -145,12 +143,12 @@ function SystemLogs() {
     return () => clearTimeout(timer)
   }, [active, filter, attempt, fetching, refetch])
   const merge = useMemo(() => indexLogHistory(history.rows, history.hasOlder), [history.rows, history.hasOlder])
-  const rows = useMemo(() => merge(live), [live, merge])
+  const rows = useMemo(() => history.before ? history.rows : merge(live), [history.before, history.rows, live, merge])
 
   return (
     <Card className="p-0">
       <div className="flex flex-wrap items-center gap-2 border-b p-3">
-        <Select value={source} onChange={(e) => setSource(e.target.value)} className="h-9 w-auto">
+        <Select aria-label={t('logs.sourceFilter')} value={source} onChange={(e) => setSource(e.target.value)} className="h-9 w-auto">
           <option value="">{t('logs.allSources')}</option>
           {['panel', 'xray', 'hysteria', 'sing-box'].map((s) => (
             <option key={s} value={s}>
@@ -158,7 +156,7 @@ function SystemLogs() {
             </option>
           ))}
         </Select>
-        <Select value={level} onChange={(e) => setLevel(e.target.value)} className="h-9 w-auto">
+        <Select aria-label={t('logs.levelFilter')} value={level} onChange={(e) => setLevel(e.target.value)} className="h-9 w-auto">
           <option value="">{t('logs.allLevels')}</option>
           <option value="warn">{t('logs.levelWarn')}</option>
           <option value="error">{t('logs.levelError')}</option>
@@ -167,6 +165,7 @@ function SystemLogs() {
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
           <Input value={search} onChange={(e) => setSearch(e.target.value)} placeholder={t('logs.search')} className="h-9 pl-9" />
         </div>
+        {history.before ? <span className="text-sm text-muted-foreground">{t('logs.archive')}</span> : <>
         <Button variant="secondary" size="sm" onClick={() => setPaused(!paused)}>
           {paused ? <Play className="h-4 w-4" /> : <Pause className="h-4 w-4" />}
           {paused ? t('logs.resume') : t('logs.pause')}
@@ -176,19 +175,20 @@ function SystemLogs() {
           {stream !== 'live' ? t(`auditFix.${stream}`) : paused ? t('logs.paused') : t('logs.live')}
         </span>
         {stream === 'disconnected' && <Button variant="secondary" size="sm" onClick={() => setAttempt((n) => n + 1)}>{t('common.retry')}</Button>}
+        </>}
       </div>
 
       {history.status}
       {rows.length === 0 && !history.status ? (
         <EmptyState icon={<Info className="h-6 w-6" />} title={t('logs.empty')} text={t('logs.emptyText')} />
       ) : (
-        <div className="max-h-[65vh] overflow-y-auto font-mono text-xs">
+        <div key={history.before} className="max-h-[65vh] overflow-y-auto font-mono text-xs">
           {rows.map((e, i) => (
-            <div key={`${e.id}-${e.ts}-${i}`} className="flex gap-3 border-b border-border/60 px-4 py-1.5 hover:bg-muted/40">
+            <div key={`${e.id}-${e.ts}-${i}`} className="flex flex-wrap items-baseline gap-x-3 gap-y-1 border-b border-border/60 px-4 py-1.5 hover:bg-muted/40">
               <span className="shrink-0 text-muted-foreground">{when(e.ts, i18n.language)}</span>
               <span className={cn('mt-1.5 h-2 w-2 shrink-0 rounded-full', levelDot[e.level])} title={e.level} />
               <span className="w-16 shrink-0 truncate text-accent-foreground">{e.source}</span>
-              <span className="min-w-0 flex-1 break-words">
+              <span className="min-w-0 basis-full wrap-anywhere sm:flex-1">
                 {e.msg}
                 {e.fields &&
                   Object.entries(e.fields).map(([k, v]) => (
@@ -199,9 +199,9 @@ function SystemLogs() {
               </span>
             </div>
           ))}
-          {history.more}
         </div>
       )}
+      {history.more}
     </Card>
   )
 }
@@ -254,7 +254,7 @@ function AuditList() {
   const { rows, status, more } = useJournal(['audit'], api.audit)
   const [open, setOpen] = useState<number | null>(null)
 
-  if (!rows.length && !status) {
+  if (!rows.length && !status && !more) {
     return (
       <Card>
         <EmptyState icon={<Info className="h-6 w-6" />} title={t('logs.empty')} text={t('logs.emptyText')} />

@@ -136,6 +136,17 @@ export type RoutingSettings = {
   rules: RoutingRule[]
   warp: { mode: WarpMode; transport: 'wireguard' | 'masque'; alternate?: 'wireguard' | 'masque'; registered: boolean; warpPlus: boolean; address4?: string; address6?: string; endpoint?: string; registeredAt?: string }
   dns: {
+    local?: boolean
+    clientFakeIP?: boolean
+    adsDNSOnly?: boolean
+    listURLs?: string[]
+    queryLog?: boolean
+    stale?: boolean
+    filter?: string
+    threat?: string
+    resolvers?: string[]
+    allow?: string[]
+    deny?: string[]
     upstream: string
     custom: string
     strategy: 'prefer4' | 'ipv4' | 'both'
@@ -162,22 +173,28 @@ export type RouteQuery = {
 }
 export type RouteResult = {
   steps: { index: number; rule: string; exit: Outbound; reason: '' | 'geo' | 'address' | 'user' }[]
-  dns: string; dnsMode: '' | 'main' | 'extra' | 'hosts' | 'geo'
+  dns: string; dnsMode: '' | 'local' | 'allow' | 'deny' | 'main' | 'extra' | 'hosts' | 'geo'
   strategy: RoutingSettings['dns']['strategy']; remoteWarp: boolean; skipped: number
 }
 
 export type DomainInfo = {
+  provider: 'duckdns' | 'cloudflare'
+  zoneId: string
+  proxied: boolean
+  wildcard: boolean
   name: string
   domain: string
   hasToken: boolean
   ipMode: 'auto' | 'custom'
   ip: string
   staging: boolean
-  status: { ipUpdatedAt: string; ipError: string; lastAttempt: string; lastError: string; progress: string }
-  cert: { domain: string; notAfter: string; issuer: string; staging: boolean; active: boolean } | null
+  status: { address?: string; ipUpdatedAt: string; ipError: string; lastAttempt: string; lastError: string; progress: string }
+  cert: { domain: string; wildcard: boolean; notAfter: string; issuer: string; staging: boolean; active: boolean } | null
   publicHost: string
   terms: string
 }
+
+export type DomainForm = Pick<DomainInfo, 'provider' | 'zoneId' | 'proxied' | 'wildcard' | 'name' | 'ipMode' | 'ip' | 'staging'> & { token: string; adopt: boolean }
 
 // Клиент AmneziaWG, привязанный к пользователю панели.
 export type AmneziaLink = { container: string; key: string; userId: number }
@@ -295,6 +312,8 @@ export type Inbound = {
   publicKey?: string
   shortId?: string
   xhttpPath?: string
+  splitHost?: string
+  splitActive?: boolean
   xhttpMode?: string
   grpcServiceName?: string
   obfs: boolean
@@ -320,6 +339,7 @@ export type InboundInput = {
   serverName: string
   fingerprint: string
   xhttpPath: string
+  splitHost?: string
   xhttpMode: string
   grpcServiceName: string
   wsPath: string
@@ -343,6 +363,7 @@ export type InboundSuggest = {
 }
 
 export type SubscriptionPreviewRow = {
+  legacyReality?: 'filtered' | 'kept'
   inboundId: number
   remark: string
   protocol: Protocol
@@ -369,6 +390,7 @@ export type ServerHistoryBucket = {
   start: number
   count: number
   restarts: number
+  cpu: number | null
   load: number | null
   memory: number | null
   disk: number | null
@@ -394,6 +416,7 @@ export type SystemInfo = {
       uptimeSeconds: number
       memTotal: number
       memAvailable: number
+      cpuPercent?: number | null
       load1: number
       load5: number
       load15: number
@@ -516,7 +539,7 @@ export const api = {
   },
   domain: {
     get: () => request<DomainInfo>('GET', 'domain'),
-    save: (d: { name: string; token: string; ipMode: string; ip: string; staging: boolean }) => request<DomainInfo>('PUT', 'domain', d),
+    save: (d: DomainForm) => request<DomainInfo>('PUT', 'domain', d),
     issue: () => request<{ started: boolean }>('POST', 'domain/issue', {}),
     remove: () => request<DomainInfo>('DELETE', 'domain'),
   },
@@ -554,6 +577,11 @@ export const api = {
     return Array.isArray(data) ? { entries: data, partial: false } : data
   },
   routing: {
+    inspectDNS: (domain: string) => request<{ domain: string; reason: string }>('POST', 'routing/dns/inspect', { domain }),
+    dnsStats: () => request<{ day: { queries: number; blocked: number; hits: number; failures: number }; standby?: string[]; entries: number; staleHits: number; logging: boolean; geoRules: number; lists?: { rules: number; updated: number; error: boolean }[]; log?: { at: number; domain: string; reason: string }[]; unavailable?: boolean; active: boolean; queries: number; hits: number; blocked: number; failures: number; rules: number; filter: string; updated: number; listError: boolean; threat: string; threatRules: number; threatUpdated: number; threatError: boolean; wins: Record<string, number> }>('GET', 'routing/dns/stats'),
+    exposure: (testId: string, signal: AbortSignal) =>
+      request<{ testId: string; incomplete: boolean; truncated: boolean; resolvers?: { ip: string; operator: string; org: string; country: string }[] }>(
+        'POST', 'routing/dns/exposure', { testId }, signal),
     checkDNS: (domain: string, type: DnsCheck['type'], signal: AbortSignal) =>
       request<DnsCheck>('POST', 'routing/dns/check', { domain, type }, signal),
     get: () => request<RoutingSettings>('GET', 'routing'),
@@ -600,6 +628,9 @@ export const api = {
     traffic: (id: number, days = 30) => request<DayTraffic[]>('GET', `users/${id}/traffic?days=${days}`),
     trafficMinutes: (id: number, day?: string) => request<MinuteTraffic[]>('GET', `users/${id}/traffic/minutes${day ? `?day=${day}` : ''}`),
     fetches: (id: number) => request<SubFetch[]>('GET', `users/${id}/fetches`),
+    devices: (id: number) => request<DeviceList>('GET', `users/${id}/devices`),
+    updateDevices: (id: number, patch: { limit: number } | { id: number; trusted: boolean }) =>
+      request<DeviceList>('PUT', `users/${id}/devices`, patch),
     extend: (id: number, days: number) => request<User>('POST', `users/${id}/extend`, { days }),
     resetTraffic: (id: number) => request<User>('POST', `users/${id}/reset-traffic`, {}),
   },
@@ -624,7 +655,9 @@ export type CoresAuto = {
 }
 
 // Одно обновление подписки: когда, каким приложением (User-Agent), с какого IP.
-export type SubFetch = { at: string; app: string; ip: string }
+type ClientInfo = { app?: string; model?: string; os?: string; core?: string; identified: boolean; compatibility?: 'filtered' | 'kept' }
+type DeviceList = { limit: number; devices: (ClientInfo & { id: number; trusted: boolean; firstSeen: string; lastSeen: string })[] }
+export type SubFetch = { at: string; app: string; ip: string; client: ClientInfo }
 
 // Что подписка сообщает приложению кроме подключений.
 export type SubSettings = { title: string; interval: number; announce: string; supportUrl: string }

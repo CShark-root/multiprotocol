@@ -22,14 +22,19 @@ import (
 var ErrNotInstalled = errors.New("core binary is not installed")
 
 type Spec struct {
-	Name     string   // for messages: "xray", "hysteria in-3"
-	Bin      string   // absolute path or name on PATH
-	Dir      string   // where config files are written
-	Config   string   // config file name inside Dir, e.g. "config.json"
-	Args     []string // run arguments; "{config}" is replaced with the config path
-	TestArgs []string // optional validation command, same placeholder
-	Env      []string // extra environment
-	Log      *slog.Logger
+	Name        string   // for messages: "xray", "hysteria in-3"
+	Bin         string   // absolute path or name on PATH
+	Dir         string   // where config files are written
+	Config      string   // config file name inside Dir, e.g. "config.json"
+	Args        []string // run arguments; "{config}" is replaced with the config path
+	TestArgs    []string // optional validation command, same placeholder
+	Env         []string // extra environment
+	Log         *slog.Logger
+	BeforeStart func() error
+	// TryLive runs under the process lock after validation and file swap.
+	// Returning false always rebuilds the process from the full config,
+	// even on cancellation or after a partially applied change.
+	TryLive func(context.Context, []byte, []byte) bool
 }
 
 type Runner struct {
@@ -139,6 +144,10 @@ func (r *Runner) Apply(ctx context.Context, cfg []byte) error {
 	}
 
 	wasActive := r.current != nil
+	if r.proc != nil && version == r.geoVersion && r.spec.TryLive != nil && r.spec.TryLive(ctx, r.current, cfg) {
+		r.current, r.lastErr = bytes.Clone(cfg), ""
+		return nil
+	}
 	r.stopLocked()
 	startErr := r.startLocked(live)
 	if startErr == nil {
@@ -170,6 +179,11 @@ func (r *Runner) Apply(ctx context.Context, cfg []byte) error {
 }
 
 func (r *Runner) startLocked(configPath string) error {
+	if r.spec.BeforeStart != nil {
+		if err := r.spec.BeforeStart(); err != nil {
+			return err
+		}
+	}
 	cmd := exec.Command(r.spec.Bin, expand(r.spec.Args, configPath)...)
 	cmd.Env = append(os.Environ(), r.spec.Env...)
 	// os/exec drains both streams before Wait returns. Bound the wait if

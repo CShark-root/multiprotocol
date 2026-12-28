@@ -115,6 +115,51 @@ func SharePorts(list []store.Inbound, rt Routing, api string, reserved ...int) (
 		cfg.Listeners[li].Routes = append(cfg.Listeners[li].Routes, sniproxy.Route{SNI: ib.Settings.Reality.ServerNames[0], To: loopback(sport)})
 		out[i].Port, out[i].LocalOnly = sport, true
 	}
+	// Split-XHTTP uses two security layers but exactly one XHTTP session map.
+	for i := range out {
+		x := &out[i]
+		tls := x.Settings.SplitHTTP
+		if !x.Enabled || tls == nil || !tls.DomainCert {
+			continue
+		}
+		port := list[i].Port
+		if x.NodeID != 0 || x.Protocol != "vless" || x.Transport != "xhttp" || x.Settings.XHTTP == nil || tls.SNI == "" || tls.KeyPEM == "" || tls.CertPEM == "" {
+			return nil, nil, fmt.Errorf("invalid split XHTTP inbound %d", x.ID)
+		}
+		if err := validateRealitySNI(*x); err != nil {
+			return nil, nil, err
+		}
+		for _, name := range x.Settings.Reality.ServerNames {
+			if strings.EqualFold(name, tls.SNI) {
+				return nil, nil, fmt.Errorf("duplicate split XHTTP SNI on TCP %d", port)
+			}
+		}
+		li, ok := byPort[port]
+		if !ok {
+			xport, err := allocate(x.ID)
+			if err != nil {
+				return nil, nil, err
+			}
+			x.Port, x.LocalOnly = xport, true
+			li = len(cfg.Listeners)
+			cfg.Listeners = append(cfg.Listeners, sniproxy.Listener{Listen: net.JoinHostPort("", strconv.Itoa(port)), Default: sniproxy.Route{To: loopback(xport), ProxyProtocol: true}})
+		}
+		for _, route := range cfg.Listeners[li].Routes {
+			if strings.EqualFold(route.SNI, tls.SNI) {
+				return nil, nil, fmt.Errorf("duplicate split XHTTP SNI on TCP %d", port)
+			}
+		}
+		var err error
+		x.SplitTLSBranch, err = allocate(x.ID)
+		if err != nil {
+			return nil, nil, err
+		}
+		x.SplitReceiver, err = allocate(x.ID)
+		if err != nil {
+			return nil, nil, err
+		}
+		cfg.Listeners[li].Routes = append(cfg.Listeners[li].Routes, sniproxy.Route{SNI: tls.SNI, To: loopback(x.SplitTLSBranch), ProxyProtocol: true})
+	}
 	if len(cfg.Listeners) == 0 {
 		return out, nil, nil
 	}

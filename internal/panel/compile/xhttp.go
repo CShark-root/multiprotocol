@@ -7,6 +7,30 @@ import (
 	"panel/internal/panel/store"
 )
 
+// Both encrypted frontends accept only fallbacks. Authentication, traffic
+// accounting and session matching happen on the single loopback receiver.
+func splitInbounds(ib store.Inbound, users []store.User) []any {
+	t := ib.Settings.SplitHTTP
+	in := xrayInbound(ib, users)
+	in["port"] = ib.SplitReceiver
+	in["streamSettings"] = map[string]any{"network": "xhttp", "xhttpSettings": XHTTPServer(ib.Settings.XHTTP), "sockopt": map[string]any{"acceptProxyProtocol": true}}
+	front := func(tag string, port int, stream map[string]any) any {
+		so := store.SockoptSettings{}
+		if ib.Settings.Sockopt != nil {
+			so = *ib.Settings.Sockopt
+		}
+		so.AcceptProxyProtocol = true
+		stream["sockopt"] = sockopt(so)
+		return map[string]any{"listen": "127.0.0.1", "port": port, "protocol": "vless", "tag": tag + strconv.FormatInt(ib.ID, 10),
+			"settings":       map[string]any{"clients": []any{}, "decryption": "none", "fallbacks": []any{map[string]any{"dest": loopback(ib.SplitReceiver), "xver": 1}}},
+			"streamSettings": stream}
+	}
+	ib.Transport = "tcp"
+	tls := map[string]any{"network": "raw", "security": "tls", "tlsSettings": map[string]any{
+		"alpn": []string{"h2", "http/1.1"}, "certificates": []any{map[string]any{"certificate": pemLines(t.CertPEM), "key": pemLines(t.KeyPEM)}}}}
+	return []any{in, front("split-up-", ib.SplitTLSBranch, tls), front("split-down-", ib.Port, realityStream(ib))}
+}
+
 // XHTTP settings are split by who reads them. Both sides must agree on the
 // "shape" (padding, placements, method); some knobs exist only on the server
 // (buffering, SSE header) and some only on the client (xmux, post pacing).

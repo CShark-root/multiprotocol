@@ -47,6 +47,10 @@ type client struct {
 }
 
 func newClient(t *testing.T) *client {
+	return newClientWithVersion(t, nil)
+}
+
+func newClientWithVersion(t *testing.T, version func(int64) string) *client {
 	t.Helper()
 	dataDir := t.TempDir()
 	st, err := store.Open(context.Background(), filepath.Join(dataDir, "panel.db"))
@@ -60,18 +64,19 @@ func newClient(t *testing.T) *client {
 	}
 
 	h := api.New(api.Deps{
-		Panel:    api.PanelConfig{DataDir: dataDir, Current: panelCfg},
-		BasePath: base,
-		Auth:     auth.NewService(st),
-		Users:    service.NewUsers(st, nil),
-		Inbounds: service.NewInbounds(st, nil, 1),
-		Events:   service.NewEvents(st),
-		Routing:  service.NewRouting(st, service.NewEvents(st), t.TempDir(), nil, nil, slog.Default()),
-		Domains:  service.NewDomains(st, service.NewEvents(st), t.TempDir(), slog.Default()),
-		Telegram: service.NewNotifier(st, service.NewEvents(st), t.TempDir(), "test", slog.Default()),
-		Journal:  journal.NewHub(st),
-		Store:    st,
-		Agent:    agent.New(),
+		XrayVersion: version,
+		Panel:       api.PanelConfig{DataDir: dataDir, Current: panelCfg},
+		BasePath:    base,
+		Auth:        auth.NewService(st),
+		Users:       service.NewUsers(st, nil),
+		Inbounds:    service.NewInbounds(st, nil, 1),
+		Events:      service.NewEvents(st),
+		Routing:     service.NewRouting(st, service.NewEvents(st), t.TempDir(), nil, nil, slog.Default()),
+		Domains:     service.NewDomains(st, service.NewEvents(st), t.TempDir(), slog.Default()),
+		Telegram:    service.NewNotifier(st, service.NewEvents(st), t.TempDir(), "test", slog.Default()),
+		Journal:     journal.NewHub(st),
+		Store:       st,
+		Agent:       agent.New(),
 		Web: fstest.MapFS{
 			"index.html":      {Data: []byte("<html><head><title>x</title></head></html>")},
 			"assets/app-1.js": {Data: []byte("console.log(1)")},
@@ -79,7 +84,7 @@ func newClient(t *testing.T) *client {
 		PublicHost: "203.0.113.5",
 		SubBaseURL: "https://203.0.113.5:4000/" + subPath + "/",
 	})
-	sub := api.NewSubscription(api.SubscriptionDeps{SubPath: subPath, Store: st, PublicHost: "203.0.113.5", Decoy: config.DecoyNotFound})
+	sub := api.NewSubscription(api.SubscriptionDeps{XrayVersion: version, SubPath: subPath, Store: st, Events: service.NewEvents(st), PublicHost: "203.0.113.5", Decoy: config.DecoyNotFound})
 	srv := httptest.NewServer(stealth.Gate(config.DecoyNotFound, map[string]http.Handler{base: h, subPath: sub}))
 	t.Cleanup(srv.Close)
 	jar, _ := cookiejar.New(nil)

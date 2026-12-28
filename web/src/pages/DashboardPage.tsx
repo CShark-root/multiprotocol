@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useRouteContext } from '@tanstack/react-router'
 import { ArrowDown, ArrowUp, Clock, Cpu, Gauge, MemoryStick, Power, RotateCw, Wifi } from 'lucide-react'
 import { ApiError, api } from '@/lib/api'
-import { formatBitrate, formatBytes, formatDuration, loadPercent } from '@/lib/utils'
+import { formatBitrate, formatBytes, formatDuration, formatCPU } from '@/lib/utils'
 import { Badge, Button, Card, Dialog, Field, Input, PageHeader, Ring } from '@/components/ui'
 import type { User } from '@/lib/api'
 import { DashboardTraffic } from '@/components/DashboardTraffic'
@@ -94,11 +94,11 @@ export function DashboardPage() {
             hint={sys ? t('dashboard.memoryFree', { free: formatBytes(sys.memAvailable, lng), total: formatBytes(sys.memTotal, lng) }) : undefined}
           />
         </HistoryButton>
-        <HistoryButton metric="load">
+        <HistoryButton metric="cpu">
           <Stat
             icon={<Cpu className="h-4 w-4" />}
             label={t('dashboard.load')}
-            value={sys?.cpus ? `${loadPercent(sys.load1, sys.cpus)}%` : '—'}
+            value={formatCPU(sys?.cpuPercent)}
             hint={
               sys?.cpus
                 ? t('dashboard.loadHint', { l1: sys.load1.toFixed(2), l5: sys.load5.toFixed(2), l15: sys.load15.toFixed(2), cpus: sys.cpus })

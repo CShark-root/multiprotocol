@@ -43,7 +43,7 @@ export function WelcomePage() {
           {id => <Input id={id} autoComplete="off" placeholder="vpn.example.org" value={hosts.own ?? ''} onChange={e => setHost(e.target.value.trim())} />}
         </Field>}
       </Card>
-      {mode === 'duck' && <div className="mt-4"><DomainCard /></div>}
+      {mode === 'duck' && <div className="mt-4"><DomainCard onSaved={domain => setHosts(old => ({ ...old, duck: domain || undefined }))} /></div>}
     </div>
     {visited.includes(1) && <div hidden={index !== 1} className="space-y-4">
       <AddressCard host={hosts[mode]} onHost={setHost} />

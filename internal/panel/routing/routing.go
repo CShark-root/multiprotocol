@@ -141,9 +141,22 @@ const (
 )
 
 type DNSSettings struct {
-	Upstream string `json:"upstream"` // a key of DNSUpstreams, "system" or "custom"
-	Custom   string `json:"custom"`   // https://host/dns-query or an IP (plain UDP)
-	Strategy string `json:"strategy"`
+	ClientFakeIP bool     `json:"clientFakeIP,omitempty"`
+	AdsDNSOnly   bool     `json:"adsDNSOnly,omitempty"`
+	UseGeo       bool     `json:"-"`
+	QueryLog     bool     `json:"queryLog,omitempty"`
+	Stale        bool     `json:"stale,omitempty"`
+	ListURLs     []string `json:"listURLs,omitempty"`
+	Local        bool     `json:"local,omitempty"`
+	Filter       string   `json:"filter,omitempty"`
+	Threat       string   `json:"threat,omitempty"`
+	Resolvers    []string `json:"resolvers,omitempty"`
+	Allow        []string `json:"allow,omitempty"`
+	Deny         []string `json:"deny,omitempty"`
+	LocalPort    int      `json:"-"`        // Assigned after splitting off the remote node configs.
+	Upstream     string   `json:"upstream"` // a key of DNSUpstreams, "system" or "custom"
+	Custom       string   `json:"custom"`   // https://host/dns-query or an IP (plain UDP)
+	Strategy     string   `json:"strategy"`
 
 	// Extra servers for some sites, e.g. Yandex DNS for Russian domains.
 	Extra []DNSExtra `json:"extra"`
@@ -577,6 +590,7 @@ func (d DNSSettings) Server() (DNSServer, bool) {
 // Final is a rule after presets are expanded and users are named the way
 // the cores know them.
 type Final struct {
+	AdsPreset bool
 	Name      string
 	Match     []string
 	Ports     string
@@ -618,8 +632,22 @@ func (s Settings) Expand(email func(int64) string, has func(entry string) bool) 
 	if p.BlockBittorrent {
 		rules = append(rules, Final{Name: "preset:bittorrent", Protocols: []string{"bittorrent"}, Outbound: Block})
 	}
+	if s.DNS.Local {
+		// A suffix block cannot express a narrower exception. Keep those
+		// overlapping pairs at the resolver, where exceptions win.
+		var match []string
+		for _, domain := range s.DNS.Deny {
+			if s.DNS.ManualRule(domain) == "allow" || slices.ContainsFunc(s.DNS.Allow, func(v string) bool { return strings.HasSuffix(v, "."+domain) }) {
+				continue
+			}
+			match = append(match, "domain:"+domain)
+		}
+		if len(match) > 0 {
+			rules = append(rules, Final{Name: "preset:dns-deny", Match: match, Outbound: Block})
+		}
+	}
 	if p.BlockAds {
-		rules = append(rules, Final{Name: "preset:ads", Match: []string{"geosite:category-ads-all"}, Outbound: Block})
+		rules = append(rules, Final{AdsPreset: true, Name: "preset:ads", Match: []string{"geosite:category-ads-all"}, Outbound: Block})
 	}
 	for _, r := range s.Rules {
 		if !r.Enabled {
@@ -722,7 +750,86 @@ func available(rules []Final, has func(string) bool) []Final {
 	return out
 }
 
+// ManualRule checks a normalized domain against the administrator's DNS
+// overrides. A matching exception takes priority over all DNS block lists.
+func (d DNSSettings) ManualRule(name string) string {
+	matches := func(v string) bool { return name == v || strings.HasSuffix(name, "."+v) }
+	if slices.ContainsFunc(d.Allow, matches) {
+		return "allow"
+	}
+	if slices.ContainsFunc(d.Deny, matches) {
+		return "deny"
+	}
+	return ""
+}
+
+func ValidListURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return len(raw) <= 1024 && err == nil && u.Scheme == "https" && u.User == nil && u.Fragment == "" && u.RawQuery == "" && !u.ForceQuery && u.Port() == "" && u.Host == u.Hostname() && domainRe.MatchString(u.Hostname()) && strings.Contains(u.Hostname(), ".") && net.ParseIP(u.Hostname()) == nil
+}
+
 func normalizeDNSExtra(d *DNSSettings) error {
+	var urls []string
+	for _, raw := range d.ListURLs {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || slices.Contains(urls, raw) {
+			continue
+		}
+		if len(urls) >= 3 || !ValidListURL(raw) {
+			return validate.Fail("dns.listURLs", "expected up to 3 public HTTPS list URLs without credentials, ports or query strings")
+		}
+		urls = append(urls, raw)
+	}
+	d.ListURLs = urls
+	switch d.Threat {
+	case "", "tif.mini", "tif.medium", "tif":
+	default:
+		return validate.Fail("dns.threat", "unknown threat list")
+	}
+	switch d.Filter {
+	case "", "geo", "light", "multi", "pro":
+	default:
+		return validate.Fail("dns.filter", "unknown filter")
+	}
+	if len(d.Resolvers) > 4 {
+		return validate.Fail("dns.resolvers", "too many resolvers")
+	}
+	var others []string
+	for _, name := range d.Resolvers {
+		if !strings.HasPrefix(DNSUpstreams[name], "https://") {
+			return validate.Fail("dns.resolvers", "expected a built-in DoH server")
+		}
+		if name != d.Upstream && !slices.Contains(others, name) {
+			others = append(others, name)
+		}
+	}
+	d.Resolvers = others
+	if d.Local && !strings.HasPrefix(DNSUpstreams[d.Upstream], "https://") {
+		return validate.Fail("dns.upstream", "local DNS requires a built-in DoH server")
+	}
+	for _, list := range []*[]string{&d.Allow, &d.Deny} {
+		if len(*list) > 500 {
+			return validate.Fail("dns.filter", "maximum 500 domains per list")
+		}
+		clean := []string{}
+		for _, v := range *list {
+			v = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(v)), ".")
+			if v == "" {
+				continue
+			}
+			if !domainRe.MatchString(v) || len(v) > 253 || strings.HasSuffix(v, ".") || !strings.Contains(v, ".") || net.ParseIP(v) != nil {
+				return validate.Fail("dns.filter", "invalid domain: "+v)
+			}
+			if !slices.Contains(clean, v) {
+				clean = append(clean, v)
+			}
+		}
+		if len(clean) > 0 {
+			*list = clean
+		} else {
+			*list = nil
+		}
+	}
 	if d.Extra == nil {
 		d.Extra = []DNSExtra{}
 	}
@@ -780,6 +887,9 @@ func normalizeDNSExtra(d *DNSSettings) error {
 // DNSGeoNames lists geosite categories the extra DNS servers refer to.
 func (d DNSSettings) DNSGeoNames() []string {
 	var out []string
+	if d.Local && d.Filter == "geo" {
+		out = append(out, "category-ads-all")
+	}
 	for _, e := range d.Extra {
 		for _, m := range e.Domains {
 			if v, ok := strings.CutPrefix(m, "geosite:"); ok {

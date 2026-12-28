@@ -46,7 +46,7 @@ func TestNodeSyncAuthorization(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		nodes.SetDesired(n.ID, nodes.XrayAPI(n.ID), map[string][]byte{"xray": []byte("new")}, nil, nil)
+		nodes.SetDesired(n.ID, nodes.XrayAPI(n.ID), nodes.SupportsDNS(n.ID), map[string][]byte{"xray": []byte("new")}, nil, nil)
 	})
 	poll(token, body, 404)
 	for range 3 {

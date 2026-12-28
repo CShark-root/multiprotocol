@@ -60,3 +60,34 @@ func TestSharePorts(t *testing.T) {
 		t.Fatal("splitter without vless-sb")
 	}
 }
+
+func TestSplitSharePorts(t *testing.T) {
+	list := []store.Inbound{
+		{ID: 1, Protocol: "vless", Transport: "xhttp", Port: 443, Enabled: true, Settings: store.InboundSettings{
+			Reality: &store.RealitySettings{ServerNames: []string{"reality.example.org"}}, XHTTP: &store.XHTTPSettings{Path: "/x", Mode: "auto"},
+			SplitHTTP: &store.TLSSettings{SNI: "upload.example.org", DomainCert: true, KeyPEM: "key", CertPEM: "cert"}}},
+		{ID: 2, Protocol: "vless-sb", Port: 443, Enabled: true, Settings: store.InboundSettings{Reality: &store.RealitySettings{ServerNames: []string{"sb.example.org"}}}},
+	}
+	out, raw, err := SharePorts(list, Routing{}, "127.0.0.1:61001", 61002)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg sniproxy.Config
+	if json.Unmarshal(raw, &cfg) != nil || len(cfg.Listeners) != 1 || len(cfg.Listeners[0].Routes) != 2 {
+		t.Fatal(string(raw))
+	}
+	used := map[int]bool{0: true, 443: true, 61001: true, 61002: true}
+	for _, port := range []int{out[0].Port, out[1].Port, out[0].SplitTLSBranch, out[0].SplitReceiver} {
+		if used[port] {
+			t.Fatal("port conflict", port)
+		}
+		used[port] = true
+	}
+	if !out[0].LocalOnly || !out[1].LocalOnly || list[0].Port != 443 || list[0].SplitReceiver != 0 {
+		t.Fatal("incorrect routing or mutation")
+	}
+	list[1].Settings.Reality.ServerNames[0] = "UPLOAD.example.org"
+	if _, _, err := SharePorts(list, Routing{}, ""); err == nil {
+		t.Fatal("SNI clash accepted")
+	}
+}

@@ -150,7 +150,9 @@ func hysteriaRouting(rt Routing) (acl map[string]any, outbounds []any, resolver 
 		acl["geoip"] = rt.GeoDir + "/geoip.dat"
 		acl["geosite"] = rt.GeoDir + "/geosite.dat"
 	}
-	if srv, ok := rt.DNS.Server(); ok {
+	if rt.DNS.LocalPort > 0 {
+		resolver = map[string]any{"type": "tcp", "tcp": map[string]any{"addr": "127.0.0.1:" + strconv.Itoa(rt.DNS.LocalPort), "timeout": "5s"}}
+	} else if srv, ok := rt.DNS.Server(); ok {
 		if srv.URL != "" {
 			resolver = map[string]any{"type": "https", "https": map[string]any{"addr": srv.Addr, "sni": srv.Host, "timeout": "5s"}}
 		} else {

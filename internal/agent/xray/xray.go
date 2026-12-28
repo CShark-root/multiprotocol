@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -17,8 +18,10 @@ import (
 )
 
 type Adapter struct {
-	runner  *core.Runner
-	apiAddr string // 127.0.0.1:port of the stats API
+	runner   *core.Runner
+	apiAddr  string // 127.0.0.1:port of the stats API
+	socket   string
+	endpoint string
 
 	mu      sync.Mutex
 	version string
@@ -26,24 +29,52 @@ type Adapter struct {
 
 // New reads the geoip/geosite .dat files from assetDir.
 func New(bin, dir, assetDir, apiAddr string, log *slog.Logger) *Adapter {
-	return &Adapter{
-		apiAddr: apiAddr,
-		runner: core.NewRunner(core.Spec{
-			Name:     "xray",
-			Bin:      bin,
-			Dir:      dir,
-			Config:   "config.json",
-			Args:     []string{"run", "-c", "{config}"},
-			TestArgs: []string{"run", "-test", "-c", "{config}"},
-			Env:      []string{"XRAY_LOCATION_ASSET=" + assetDir},
-			Log:      log.With("source", "xray"),
-		}),
-	}
+	a := &Adapter{apiAddr: apiAddr, endpoint: apiAddr, socket: filepath.Join(dir, "control", "api.sock")}
+	a.runner = core.NewRunner(core.Spec{
+		BeforeStart: a.cleanSocket,
+		TryLive:     a.tryLive,
+		Name:        "xray",
+		Bin:         bin,
+		Dir:         dir,
+		Config:      "config.json",
+		Args:        []string{"run", "-c", "{config}"},
+		TestArgs:    []string{"run", "-test", "-c", "{config}"},
+		Env:         []string{"XRAY_LOCATION_ASSET=" + assetDir},
+		Log:         log.With("source", "xray"),
+	})
+	return a
 }
 
 func (a *Adapter) Name() string { return "xray" }
 
-func (a *Adapter) Apply(ctx context.Context, cfg []byte) error { return a.runner.Apply(ctx, cfg) }
+// CachedVersion never starts a subprocess on a public subscription request.
+func (a *Adapter) CachedVersion() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.version
+}
+
+func (a *Adapter) Apply(ctx context.Context, cfg []byte) error {
+	endpoint := a.apiAddr
+	if cfg != nil {
+		if updated, ok := a.privateAPI(ctx, cfg); ok {
+			cfg, endpoint = updated, "unix://"+a.socket
+		}
+	}
+	if err := a.runner.Apply(ctx, cfg); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.endpoint = endpoint
+	a.mu.Unlock()
+	return nil
+}
+
+func (a *Adapter) server() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return "--server=" + a.endpoint
+}
 
 func (a *Adapter) Stop() { a.runner.Stop() }
 
@@ -51,7 +82,7 @@ func (a *Adapter) Traffic(ctx context.Context) ([]agent.TrafficDelta, error) {
 	if !a.runner.Running() {
 		return nil, nil
 	}
-	out, err := a.runner.Run(ctx, 10*time.Second, "api", "statsquery", "--server="+a.apiAddr, "-pattern", "user>>>", "-reset")
+	out, err := a.runner.Run(ctx, 10*time.Second, "api", "statsquery", a.server(), "-pattern", "user>>>", "-reset")
 	if err != nil {
 		return nil, fmt.Errorf("statsquery: %s", core.Tail(out, err))
 	}
@@ -64,7 +95,7 @@ func (a *Adapter) Online(ctx context.Context) ([]agent.OnlineEntry, error) {
 	if !a.runner.Running() {
 		return nil, nil
 	}
-	out, err := a.runner.Run(ctx, 10*time.Second, "api", "statsonlineiplist", "--server="+a.apiAddr, "-all")
+	out, err := a.runner.Run(ctx, 10*time.Second, "api", "statsonlineiplist", a.server(), "-all")
 	if err != nil {
 		return nil, fmt.Errorf("statsonlineiplist: %s", core.Tail(out, err))
 	}
@@ -73,17 +104,21 @@ func (a *Adapter) Online(ctx context.Context) ([]agent.OnlineEntry, error) {
 
 func (a *Adapter) Health(ctx context.Context) agent.HealthStatus {
 	h := agent.HealthStatus{Installed: a.runner.Installed(), Running: a.runner.Running(), Message: a.runner.LastError()}
+	h.Version = a.coreVersion(ctx)
+	return h
+}
+
+func (a *Adapter) coreVersion(ctx context.Context) string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if h.Installed && a.version == "" {
+	if a.version == "" {
 		if out, err := a.runner.Run(ctx, 5*time.Second, "version"); err == nil {
 			if f := strings.Fields(string(out)); len(f) >= 2 {
 				a.version = f[1]
 			}
 		}
 	}
-	h.Version = a.version
-	return h
+	return a.version
 }
 
 // parseOnline reads `xray api statsonlineiplist -all`:

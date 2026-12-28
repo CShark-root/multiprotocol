@@ -3,13 +3,13 @@ import { useLocation, useNavigate } from '@tanstack/react-router'
 import { useTranslation } from 'react-i18next'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Archive, Activity, Cpu, Check, Download, Globe, KeyRound, Monitor, RefreshCw, Send, ShieldCheck, ShieldOff } from 'lucide-react'
-import { ApiError, api, basePath, coreVersions, extras, type PanelSettings, type SubSettings } from '@/lib/api'
+import { ApiError, api, basePath, coreVersions, extras, type DomainForm, type DomainInfo, type PanelSettings, type SubSettings } from '@/lib/api'
 import { Badge, Button, Dialog, Field, Input, PageHeader, Select, Switch, Tabs, useSavedTab, Section } from '@/components/ui'
 import { RestoreBackup } from '@/components/RestoreBackup'
 import { CopyButton, QrImage } from '@/components/share'
 import { isNewer } from '@/lib/versions'
 
-const tabs = ['access', 'security', 'maintenance'] as const
+const tabs = ['access', 'security', 'subscriptions', 'telegram', 'data', 'maintenance'] as const
 type Tab = (typeof tabs)[number]
 
 export function SettingsPage() {
@@ -39,7 +39,6 @@ export function SettingsPage() {
             <>
               <AddressCard />
               <DomainCard />
-              <SubscriptionCard />
             </>
           )}
           {tab === 'security' && (
@@ -49,14 +48,19 @@ export function SettingsPage() {
               <SessionsCard />
             </>
           )}
+          {tab === 'subscriptions' && <SubscriptionCard />}
+          {tab === 'telegram' && <TelegramCard />}
+          {tab === 'data' && (
+            <>
+              <BackupCard />
+              <TrafficHistoryCard />
+            </>
+          )}
           {tab === 'maintenance' && (
             <>
-              <TrafficHistoryCard />
               <div id="panel-update" className="scroll-mt-20"><UpdateCard /></div>
               <CoresAutoCard />
               <div id="core-update" className="scroll-mt-20"><CoreVersionsCard /></div>
-              <BackupCard />
-              <TelegramCard />
             </>
           )}
         </div>
@@ -511,7 +515,12 @@ function SessionsCard() {
   )
 }
 
-export function DomainCard() {
+function domainForm(d: DomainInfo): DomainForm {
+  const { provider, zoneId, proxied, wildcard, name, ipMode, ip, staging } = d
+  return { provider, zoneId, proxied, wildcard, name, ipMode, ip, staging, token: '', adopt: false }
+}
+
+export function DomainCard({ onSaved }: { onSaved?: (host: string) => void } = {}) {
   const { t, i18n } = useTranslation()
   const qc = useQueryClient()
   const lng = i18n.language
@@ -520,15 +529,15 @@ export function DomainCard() {
     queryKey: ['domain'],
     queryFn: api.domain.get,
     // While a certificate is being issued, follow its steps.
-    refetchInterval: (query) => (issuing || query.state.data?.status.progress ? 2000 : false),
+    refetchInterval: (query) => (issuing || query.state.data?.status.progress ? 2000 : query.state.data?.provider === 'cloudflare' ? 60000 : false),
   })
   const d = q.data
-  const [form, setForm] = useState<{ name: string; token: string; ipMode: 'auto' | 'custom'; ip: string; staging: boolean } | null>(null)
+  const [form, setForm] = useState<DomainForm | null>(null)
   const [error, setError] = useState<Record<string, string>>({})
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [previousAttempt, setPreviousAttempt] = useState('')
   useEffect(() => {
-    if (d && !form) setForm({ name: d.name, token: '', ipMode: d.ipMode || 'auto', ip: d.ip, staging: d.staging })
+    if (d && !form) setForm(domainForm(d))
   }, [d, form])
   useEffect(() => {
     // Issuance is over once a newer attempt is recorded and no step is running.
@@ -539,7 +548,8 @@ export function DomainCard() {
     mutationFn: () => api.domain.save(form!),
     onSuccess: (data) => {
       qc.setQueryData(['domain'], data)
-      setForm({ name: data.name, token: '', ipMode: data.ipMode, ip: data.ip, staging: data.staging })
+      setForm(domainForm(data))
+      onSaved?.(data.domain)
       setError({})
     },
     onError: (err) => setError(err instanceof ApiError && err.field ? { [err.field]: err.message } : { form: t('common.error') }),
@@ -555,7 +565,9 @@ export function DomainCard() {
     mutationFn: api.domain.remove,
     onSuccess: (data) => {
       qc.setQueryData(['domain'], data)
-      setForm({ name: '', token: '', ipMode: 'auto', ip: '', staging: false })
+      setForm(domainForm(data))
+      setError({})
+      onSaved?.('')
       setConfirmDelete(false)
     },
   })
@@ -563,7 +575,9 @@ export function DomainCard() {
   if (q.isError) return <Section icon={<Globe className="size-4" />} title={t('domain.title')}><Button variant="secondary" onClick={() => q.refetch()}>{t('common.retry')}</Button></Section>
   if (!d || !form) return null
   const saved = d.name !== '' && d.hasToken
-  const dirty = form.name !== d.name || form.token !== '' || form.ipMode !== d.ipMode || form.ip !== d.ip || form.staging !== d.staging
+  const cloud = form.provider === 'cloudflare'
+  const keepToken = d.hasToken && d.provider === form.provider
+  const dirty = form.provider !== d.provider || form.zoneId !== d.zoneId || form.proxied !== d.proxied || form.wildcard !== d.wildcard || form.adopt || form.name !== d.name || form.token !== '' || form.ipMode !== d.ipMode || form.ip !== d.ip || form.staging !== d.staging
   const progress = d.status.progress
   const busy = issuing || Boolean(progress)
   const days = d.cert ? Math.floor((new Date(d.cert.notAfter).getTime() - Date.now()) / 86_400_000) : 0
@@ -572,7 +586,22 @@ export function DomainCard() {
   return (
     <Section icon={<Globe className="h-4 w-4" />} title={t('domain.title')} hint={t('domain.hint')}>
       <div className="space-y-4">
-        {!saved && (
+        <Field label={t('domain.provider')}>
+          {id => <Select id={id} disabled={busy || save.isPending} value={form.provider} onChange={e => {
+            const provider = e.target.value as DomainForm['provider']
+            setForm(provider === d.provider ? domainForm(d) : {
+              provider, name: '', zoneId: '', token: '', proxied: false, adopt: false, wildcard: false, ipMode: 'auto', ip: '', staging: false,
+            })
+            setError({})
+          }}>
+            <option value="duckdns">DuckDNS</option>
+            <option value="cloudflare">Cloudflare</option>
+          </Select>}
+        </Field>
+        {cloud && <Field label="Zone ID" hint={t('domain.zoneHint')} error={error.zoneId}>
+          {id => <Input id={id} value={form.zoneId} autoComplete="off" onChange={e => setForm({ ...form, zoneId: e.target.value, adopt: false })} />}
+        </Field>}
+        {!cloud && (!saved || d.provider !== form.provider) && (
           <ol className="list-decimal space-y-1 rounded-xl bg-muted/60 p-3.5 pl-8 text-sm text-muted-foreground">
             <li>{t('domain.step1')}</li>
             <li>{t('domain.step2')}</li>
@@ -583,12 +612,12 @@ export function DomainCard() {
           <Field label={t('domain.name')} error={error.name}>
             {(id) => (
               <div className="flex items-center gap-2">
-                <Input id={id} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="myvpn" autoComplete="off" />
-                <span className="shrink-0 text-sm text-muted-foreground">.duckdns.org</span>
+                <Input id={id} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value, adopt: false })} placeholder={cloud ? 'vpn.example.org' : 'myvpn'} autoComplete="off" />
+                {!cloud && <span className="shrink-0 text-sm text-muted-foreground">.duckdns.org</span>}
               </div>
             )}
           </Field>
-          <Field label={t('domain.token')} hint={d.hasToken ? t('domain.tokenSaved') : undefined} error={error.token}>
+          <Field label={cloud ? 'Cloudflare API Token' : t('domain.token')} hint={keepToken ? t('domain.tokenSaved') : undefined} error={error.token}>
             {(id) => (
               <Input
                 id={id}
@@ -596,12 +625,31 @@ export function DomainCard() {
                 autoComplete="off"
                 value={form.token}
                 onChange={(e) => setForm({ ...form, token: e.target.value })}
-                placeholder={d.hasToken ? '••••••••' : 'xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx'}
+                placeholder={keepToken ? '••••••••' : cloud ? '' : 'xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx'}
               />
             )}
           </Field>
         </div>
-        {d.ipMode === 'custom' && d.ip && <p className="text-xs text-muted-foreground">{t('domain.ipCustomNote', { ip: d.ip })}</p>}
+        {cloud && <>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="IPv4">
+              {id => <Select id={id} value={form.ipMode} onChange={e => setForm({ ...form, ipMode: e.target.value as DomainForm['ipMode'], ip: '' })}>
+                <option value="auto">{t('domain.detect')}</option>
+                <option value="custom">{t('domain.manual')}</option>
+              </Select>}
+            </Field>
+            {form.ipMode === 'custom' && <Field label="IP" error={error.ip}>
+              {id => <Input id={id} value={form.ip} onChange={e => setForm({ ...form, ip: e.target.value })} />}
+            </Field>}
+          </div>
+          {(['wildcard', 'proxied', 'adopt'] as const).map(key => (key !== 'adopt' || error.adopt || form.adopt) && (
+            <label key={key} className="flex items-start gap-2 text-sm">
+              <input type="checkbox" className="mt-1 accent-primary" checked={form[key]} onChange={e => setForm({ ...form, [key]: e.target.checked })} />
+              <span>{t('domain.' + key, { name: form.name || 'vpn.example.org' })}</span>
+            </label>
+          ))}
+        </>}
+        {!cloud && d.ipMode === 'custom' && d.ip && <p className="text-xs text-muted-foreground">{t('domain.ipCustomNote', { ip: d.ip })}</p>}
         {error.form && <p className="text-sm text-destructive">{error.form}</p>}
         {(dirty || !saved) && (
           <Button onClick={() => save.mutate()} disabled={busy || issue.isPending || remove.isPending || save.isPending || !form.name}>
@@ -612,20 +660,26 @@ export function DomainCard() {
         {saved && (
           <div className="space-y-3 border-t pt-4">
             <div className="flex flex-wrap items-center gap-2 text-sm">
-              <span className="font-mono">{d.domain}</span>
+              <span className="break-all font-mono">{d.domain}</span>
               {d.status.ipError ? (
                 <Badge tone="danger">{t('domain.dnsFailed')}</Badge>
-              ) : d.status.ipUpdatedAt ? (
-                <Badge tone="success">{t('domain.dnsOk', { ip: d.ipMode === 'custom' ? d.ip : t('domain.ipAuto') })}</Badge>
+              ) : d.status.ipUpdatedAt && !d.status.ipUpdatedAt.startsWith('0001') ? (
+                <Badge tone="success">{t('domain.dnsOk', { ip: d.ipMode === 'custom' ? d.ip : d.status.address || t('domain.ipAuto') })}</Badge>
               ) : null}
             </div>
+            {d.provider === 'cloudflare' && <div className="space-y-1 text-xs text-muted-foreground">
+              {d.status.ipUpdatedAt && !d.status.ipUpdatedAt.startsWith('0001') && <p>{t('domain.lastCheck', { time: fmt(d.status.ipUpdatedAt) })}</p>}
+              {d.ipMode === 'auto' && <p>{t('domain.autoCheck')}</p>}
+              {(d.wildcard || d.cert?.wildcard) && <p>{t('domain.wildcardScope')}</p>}
+              {d.cert && d.cert.wildcard !== d.wildcard && <p className="font-medium text-foreground">{t('domain.reissueNeeded')}</p>}
+            </div>}
             {d.status.ipError && <p className="text-xs text-destructive">{d.status.ipError}</p>}
 
             {d.cert ? (
               <div className="rounded-xl bg-muted/60 p-3.5 text-sm">
                 <div className="flex flex-wrap items-center gap-2">
                   {d.cert.active ? <ShieldCheck className="h-4 w-4 text-success" /> : <ShieldOff className="h-4 w-4 text-destructive" />}
-                  <span className="font-medium">{t('domain.certFor', { domain: d.cert.domain })}</span>
+                  <span className="break-all font-medium">{t('domain.certFor', { domain: d.cert.wildcard ? [d.cert.domain, '*.' + d.cert.domain].join(', ') : d.cert.domain })}</span>
                   {!d.cert.active && <Badge tone="danger">{t('domain.inactive')}</Badge>}
                   {d.cert.staging && <Badge tone="warning">{t('domain.stagingBadge')}</Badge>}
                 </div>
@@ -1314,7 +1368,7 @@ function CoreVersionsCard() {
                 {c.error && <p className="mt-1 text-xs text-destructive">{c.error}</p>}
                 {c.versions.length > 0 && (
                   <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                    <Select value={value} disabled={busy} onChange={(e) => setPicked({ ...picked, [c.core]: e.target.value })} className="w-auto min-w-56">
+                    <Select aria-label={t('coreVersions.selectVersion', { name: coreTitles[c.core] ?? c.core })} value={value} disabled={busy} onChange={(e) => setPicked({ ...picked, [c.core]: e.target.value })} className="max-w-full sm:w-auto sm:min-w-56">
                       {!c.versions.some((v) => v.version === c.current) && <option value={c.current}>{c.current}</option>}
                       {c.versions.map((v) => (
                         <option key={v.version} value={v.version}>

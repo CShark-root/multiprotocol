@@ -28,34 +28,35 @@ import (
 )
 
 type Deps struct {
-	Stopping   <-chan struct{}
-	RunTask    func(func(context.Context))
-	BasePath   string // secret path segment, without slashes
-	Auth       *auth.Service
-	Users      *service.Users
-	Inbounds   *service.Inbounds
-	Syncer     *service.Syncer // nil without a local agent
-	Events     *service.Events
-	Journal    *journal.Hub
-	Store      *store.Store // read-only views: logs, events, audit
-	Scanner    *service.Scanner
-	Routing    *service.Routing
-	Cores      *service.CoreUpdater // nil без локального агента
-	Nodes      *service.Nodes       // nil без локального агента
-	Billing    *service.Billing
-	CertPin    string // SHA-256 самоподписанного сертификата панели (hex); "" — сертификат от CA
-	Domains    *service.Domains
-	Telegram   *service.Notifier
-	Amnezia    *amnezia.HelperClient // nil: no Amnezia tab data
-	Reboot     func() error          // nil where rebooting is not possible (dev, tests)
-	Panel      PanelConfig
-	Agent      *agent.Agent // nil when the panel runs without a local agent
-	Web        fs.FS        // built frontend (web/dist)
-	Logger     *slog.Logger
-	TLS        bool   // served over HTTPS: Secure cookies and HSTS
-	PublicHost string // host clients connect to, for share links
-	SubBaseURL string // e.g. https://203.0.113.5:41582/<subPath>/
-	SubOverLAN bool   // subscriptions are served over plain HTTP on a LAN test setup
+	XrayVersion func(int64) string
+	Stopping    <-chan struct{}
+	RunTask     func(func(context.Context))
+	BasePath    string // secret path segment, without slashes
+	Auth        *auth.Service
+	Users       *service.Users
+	Inbounds    *service.Inbounds
+	Syncer      *service.Syncer // nil without a local agent
+	Events      *service.Events
+	Journal     *journal.Hub
+	Store       *store.Store // read-only views: logs, events, audit
+	Scanner     *service.Scanner
+	Routing     *service.Routing
+	Cores       *service.CoreUpdater // nil без локального агента
+	Nodes       *service.Nodes       // nil без локального агента
+	Billing     *service.Billing
+	CertPin     string // SHA-256 самоподписанного сертификата панели (hex); "" — сертификат от CA
+	Domains     *service.Domains
+	Telegram    *service.Notifier
+	Amnezia     *amnezia.HelperClient // nil: no Amnezia tab data
+	Reboot      func() error          // nil where rebooting is not possible (dev, tests)
+	Panel       PanelConfig
+	Agent       *agent.Agent // nil when the panel runs without a local agent
+	Web         fs.FS        // built frontend (web/dist)
+	Logger      *slog.Logger
+	TLS         bool   // served over HTTPS: Secure cookies and HSTS
+	PublicHost  string // host clients connect to, for share links
+	SubBaseURL  string // e.g. https://203.0.113.5:41582/<subPath>/
+	SubOverLAN  bool   // subscriptions are served over plain HTTP on a LAN test setup
 }
 
 type server struct {
@@ -65,6 +66,7 @@ type server struct {
 	onlineCache  *onlineCache
 	nodeLimiter  *rateLimiter
 	dnsLimiter   *rateLimiter
+	dnsTests     dnsSessions
 	restoring    atomic.Bool
 }
 
@@ -134,6 +136,8 @@ func New(d Deps) http.Handler {
 					r.Post("/", s.createUser)
 					r.Get("/{id}", s.getUser)
 					r.Get("/{id}/fetches", s.userFetches)
+					r.Get("/{id}/devices", s.userDevices)
+					r.Put("/{id}/devices", s.updateDevices)
 					r.Put("/{id}", s.updateUser)
 					r.Put("/{id}/enabled", s.setUserEnabled)
 					r.Delete("/{id}", s.deleteUser)
@@ -161,6 +165,10 @@ func New(d Deps) http.Handler {
 				r.Delete("/domain", s.deleteDomain)
 				r.Route("/routing", func(r chi.Router) {
 					r.Post("/dns/check", s.checkDNS)
+					r.Get("/dns/stats", s.dnsStats)
+					r.Post("/dns/inspect", s.inspectDNS)
+					r.Post("/dns/exposure", s.dnsExposure)
+					r.Get("/dns/probe/{test}", s.dnsProbe)
 					r.Get("/", s.getRouting)
 					r.Put("/", s.saveRouting)
 					r.Post("/preview", s.previewRouting)

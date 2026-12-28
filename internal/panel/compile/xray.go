@@ -5,6 +5,7 @@ package compile
 
 import (
 	"encoding/json"
+	"fmt"
 	"maps"
 	"net"
 	"slices"
@@ -66,6 +67,13 @@ func Xray(inbounds []store.Inbound, users []store.User, apiAddr string, rt Routi
 					continue
 				}
 			}
+			if split := ib.Settings.SplitHTTP; split != nil && split.DomainCert {
+				if ib.SplitReceiver == 0 || ib.SplitTLSBranch == 0 || !ib.LocalOnly {
+					return nil, fmt.Errorf("split XHTTP requires SNI routing")
+				}
+				ins = append(ins, splitInbounds(ib, users)...)
+				continue
+			}
 			ins = append(ins, xrayInbound(ib, users))
 		}
 	}
@@ -80,6 +88,18 @@ func Xray(inbounds []store.Inbound, users []store.User, apiAddr string, rt Routi
 		return nil, nil
 	}
 	var rules []any
+	var tunnelDNS []string
+	if rt.DNS.LocalPort > 0 {
+		for _, ib := range inbounds {
+			if ib.Enabled && (ib.Protocol == "wireguard" || IsMasque(ib.Protocol)) {
+				tunnelDNS = append(tunnelDNS, "in-"+strconv.FormatInt(ib.ID, 10))
+			}
+		}
+	}
+	if len(tunnelDNS) > 0 {
+		// Only capture the DNS destinations in the generated tunnel profiles.
+		rules = append(rules, map[string]any{"inboundTag": tunnelDNS, "ip": []string{"1.1.1.1", "1.0.0.1"}, "port": "53", "network": "tcp,udp", "outboundTag": "tunnel-dns"})
+	}
 	if bridge {
 		ins = append(ins, map[string]any{
 			"tag": "warp-bridge", "listen": "127.0.0.1", "port": rt.Bridge.Port, "protocol": "socks",
@@ -179,6 +199,9 @@ func Xray(inbounds []store.Inbound, users []store.User, apiAddr string, rt Routi
 		"outbounds": xrayOutbounds(rt, users),
 		"routing":   map[string]any{"domainStrategy": domainStrategy, "rules": rules},
 	}
+	if len(tunnelDNS) > 0 {
+		cfg["outbounds"] = append(cfg["outbounds"].([]any), map[string]any{"tag": "tunnel-dns", "protocol": "dns", "settings": map[string]any{}})
+	}
 	if len(rt.Groups) > 0 {
 		configureGroups(cfg, rt, limited)
 	}
@@ -195,10 +218,14 @@ func xrayOutbounds(rt Routing, users []store.User) []any {
 	if s := freedomStrategy(rt.DNS); s != "" {
 		direct["streamSettings"] = map[string]any{"sockopt": map[string]any{"domainStrategy": s}}
 	}
+	ipv4Strategy := "UseIPv4"
+	if rt.DNS.LocalPort > 0 {
+		ipv4Strategy = "ForceIPv4"
+	}
 	outs := []any{
 		direct,
 		map[string]any{"tag": routing.Block, "protocol": "blackhole"},
-		map[string]any{"tag": routing.IPv4, "protocol": "freedom", "streamSettings": map[string]any{"sockopt": map[string]any{"domainStrategy": "UseIPv4"}}},
+		map[string]any{"tag": routing.IPv4, "protocol": "freedom", "streamSettings": map[string]any{"sockopt": map[string]any{"domainStrategy": ipv4Strategy}}},
 	}
 	for i, w := range []*routing.WarpAccount{rt.Warp, rt.Alternate} {
 		if w == nil || i == 1 && !slices.ContainsFunc(rt.Groups, func(g routing.Group) bool { return slices.Contains(g.Members, routing.Alternate) }) {
@@ -284,6 +311,17 @@ func xrayOutbounds(rt Routing, users []store.User) []any {
 // freedomStrategy makes the direct outbound resolve with Xray's own DNS
 // (and its IPv4/IPv6 preference); with the system resolver it stays AsIs.
 func freedomStrategy(d routing.DNSSettings) string {
+	// Use* falls back to system DNS on NXDOMAIN, undoing local blocks.
+	if d.LocalPort > 0 {
+		switch d.Strategy {
+		case routing.OnlyIPv4:
+			return "ForceIPv4"
+		case routing.BothIPs:
+			return "ForceIP"
+		default:
+			return "ForceIPv4v6"
+		}
+	}
 	if _, ok := d.Server(); !ok && len(d.Extra) == 0 && len(d.Hosts) == 0 {
 		return ""
 	}
@@ -317,7 +355,9 @@ func xrayDNS(d routing.DNSSettings) map[string]any {
 		}
 		servers = append(servers, map[string]any{"address": addr(srv), "domains": e.Domains, "skipFallback": true})
 	}
-	if ok {
+	if d.LocalPort > 0 {
+		servers = append(servers, "tcp+local://127.0.0.1:"+strconv.Itoa(d.LocalPort))
+	} else if ok {
 		servers = append(servers, addr(main))
 	} else {
 		servers = append(servers, "localhost") // the system resolver
@@ -328,7 +368,7 @@ func xrayDNS(d routing.DNSSettings) map[string]any {
 	}
 	cfg := map[string]any{"servers": servers, "queryStrategy": q}
 	for k, v := range map[string]bool{
-		"disableCache": d.DisableCache, "disableFallback": d.DisableFallback,
+		"disableCache": d.DisableCache || d.LocalPort > 0, "disableFallback": d.DisableFallback,
 		"disableFallbackIfMatch": d.DisableFallbackIfMatch, "enableParallelQuery": d.Parallel, "useSystemHosts": d.SystemHosts,
 	} {
 		if v {

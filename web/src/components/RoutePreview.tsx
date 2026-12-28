@@ -111,6 +111,7 @@ function Result({ title, data, settings }: { title: string; data: RouteResult; s
     if (!step.index) return t('routePreview.fallback')
     if (Object.hasOwn(presets, step.rule)) return t(`routing.presets.${presets[step.rule as keyof typeof presets]}`)
     if (step.rule.startsWith('country:')) return t('routePreview.country') + ' ' + step.rule.slice(8).toUpperCase()
+    if (step.rule === 'preset:dns-deny') return t('localDNS.deny')
     return step.rule.replace(/^preset:warp-/, 'WARP · ') || t('routePreview.rule')
   }
   return <section className="space-y-2 border-t pt-3">
@@ -123,7 +124,7 @@ function Result({ title, data, settings }: { title: string; data: RouteResult; s
       {step.reason && <p className="text-xs text-muted-foreground">{t(`routePreview.${step.reason === 'user' ? 'userCondition' : step.reason}`)}</p>}
     </div>)}
     {data.dnsMode && <p>{data.dnsMode === 'geo' ? t('routePreview.dnsGeo') :
-      <>{t(`routePreview.${data.dnsMode === 'main' ? 'dns' : data.dnsMode}`)} · {data.dns} · {t(`routing.dnsStrategies.${data.strategy}`)}</>}</p>}
+      <>{t(`routePreview.${data.dnsMode === 'main' ? 'dns' : data.dnsMode}`)} {data.dnsMode !== 'deny' && <>· {data.dns} </>}· {t(`routing.dnsStrategies.${data.strategy}`)}</>}</p>}
     {data.remoteWarp && <p className="text-xs text-muted-foreground">{t('routePreview.remoteWarp')}</p>}
     {data.skipped > 0 && <p className="text-xs text-muted-foreground">{t('routePreview.skip', { n: data.skipped })}</p>}
   </section>

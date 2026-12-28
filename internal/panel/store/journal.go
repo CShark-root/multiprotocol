@@ -176,6 +176,9 @@ func (s *Store) ListEvents(ctx context.Context, beforeID int64, limit int) ([]Ev
 }
 
 func (s *Store) PruneEvents(ctx context.Context, maxAge time.Duration, now time.Time) error {
+	if _, err := s.db.ExecContext(ctx, "DELETE FROM subscription_devices WHERE last_seen<?", now.Add(-deviceWindow).Unix()); err != nil {
+		return err
+	}
 	_, err := s.db.ExecContext(ctx, `DELETE FROM events WHERE ts < ?`, now.Add(-maxAge).Unix())
 	return err
 }

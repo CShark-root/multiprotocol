@@ -23,7 +23,7 @@ The [installer](install.sh) downloads the latest release, checks its SHA-256 che
 1. Copy the full HTTPS address printed at the end of the installation. Keep the port and secret path in your bookmark.
 2. Open that address and compare the certificate fingerprint in your browser with the one printed in the terminal.
 3. Create your administrator account or restore a MultiProtocol backup. For a first-run restore, use the setup code from the **new** server.
-4. On a fresh setup, the wizard lets you keep the server IP, configure DuckDNS or enter your own domain. Review panel settings and enable two-factor authentication. Save each form separately. You can reopen the wizard from **Settings**.
+4. On a fresh setup, the wizard lets you keep the server IP, configure DuckDNS or Cloudflare, or enter your own domain. Review panel settings and enable two-factor authentication. Save each form separately. You can reopen the wizard from **Settings**.
 
 If you lose the address, run this on the server. It also shows the setup code while the panel is waiting for its first administrator.
 
@@ -45,6 +45,8 @@ Create an inbound, open its port in your VPS firewall, then create a user. Open 
 
 The panel also supports VMess, Shadowsocks 2022 and VLESS with REALITY on sing-box. Subscription formats include only the connections the target client can use. WireGuard profiles are distributed separately. Hiding a profile stops new downloads. Disable the user to revoke access with a previously issued key.
 
+**sing-box 1.14.4** has a [known REALITY compatibility issue](https://github.com/SagerNet/sing-box/issues/4520). If the client explicitly reports this core version, the panel omits VLESS and Trojan REALITY on Xray 26.9.8 or later from the sing-box JSON when another eligible profile is available. If there is no replacement, the original profile stays in the subscription. Check the subscription preview or the user's update history. Updating the client to sing-box 1.14.10 resolved the issue in our tests.
+
 **MASQUE** requires a recent Xray build. We tested it with 26.11.9. Only share a MASQUE inbound with users who trust each other, since Xray can pass packets between tunnel addresses outside the usual routing rules.
 
 ## Day-to-day use
@@ -55,6 +57,34 @@ The panel also supports VMess, Shadowsocks 2022 and VLESS with REALITY on sing-b
 - Enable two-factor authentication, configure Telegram alerts and schedule encrypted backups.
 
 Changing the list of active users can restart Xray and interrupt existing connections. A client may need to reconnect. Editing a user's note alone does not restart the core.
+
+### Cloudflare DNS and HTTPS
+
+In **Settings → Panel access**, choose Cloudflare and enter a full hostname such as `vpn.example.org`, your Zone ID and a [Cloudflare API token](https://developers.cloudflare.com/fundamentals/api/get-started/create-token/). Limit the token to that zone with Zone Read and DNS Edit permissions.
+
+The panel manages one IPv4 A record. It asks before taking over an existing record and leaves names with multiple A records alone. Automatic mode checks the outgoing IPv4 address every five minutes. Set the address manually if incoming connections use a different IP. Leave proxying off for direct VPN traffic. Removing the domain from the panel leaves the A record in Cloudflare.
+
+Save the settings and request the first certificate manually. The wildcard option covers both `vpn.example.org` and `*.vpn.example.org`. It does not create DNS records for subdomains. The panel uses [DNS-01](https://letsencrypt.org/docs/challenge-types/) and removes its temporary TXT records after validation. Renewal starts within 30 days of expiry. Wildcard private keys stay on the panel host and are not sent to remote agents.
+
+### Split-XHTTP
+
+On the panel host, open a VLESS + Reality connection, choose XHTTP, then open **Advanced**. Leave the Split-XHTTP domain empty for regular Reality. To split traffic, enter a proxied upload hostname covered by the panel certificate and a separate direct address for downloads. Use a different Reality SNI and the same TCP port on both paths. Port 443 is the simplest choice. See [Cloudflare HTTPS ports](https://developers.cloudflare.com/fundamentals/reference/network-ports/).
+
+Use auto or packet-up. Xray clients must preserve `extra.downloadSettings` on import. The generated Mihomo profile uses direct Reality. The subscription contains the origin address. If the panel certificate is removed, refresh subscriptions to switch to direct Reality. A separate upload hostname avoids changing how you reach the admin panel.
+
+### Local DNS
+
+In **Routing → DNS**, select a built-in DNS over HTTPS provider and enable **Local DNS**. If you select more providers, each receives the same query. The first valid response wins, including NXDOMAIN.
+
+You can combine an ad filter with [HaGeZi Threat Intelligence Feeds](https://github.com/hagezi/dns-blocklists#tif) or use either alone. Mini uses the least memory. Lists refresh daily and retain the last complete copy if an update fails. DNS exceptions take priority over both lists. Routing rules still apply.
+
+Enter one domain per line. Each entry covers subdomains. If you allow `cdn.ads.example.org` under a blocked `ads.example.org`, DNS handles that pair. Blocks without nested exceptions also apply to routing when the core sees the hostname. To apply exceptions to the GeoSite ad preset, move it to DNS on the panel host. Traffic bypassing DNS will then lose that preset's protection.
+
+Add up to three direct HTTPS URLs without query strings or redirects. The list host must have a public IPv4 address. Each file can contain up to 300,000 domain entries and 8 MiB. Supported formats include plain domains, `*.example.org`, `0.0.0.0 example.org` and `||example.org^`. Complex Adblock rules are unsupported.
+
+The cache holds up to 10,000 responses and refreshes popular entries shortly before expiry. Optionally serve stale answers for up to 30 minutes when all resolvers fail. Query logging is off by default. When enabled, administrators can see the last 100 queries held in memory on the panel host until a DNS configuration change or restart.
+
+Updated agents run their own resolver and download lists independently. Older agents, per-domain resolvers and devices using their own DNS can bypass the filters. For full-tunnel sing-box and Mihomo profiles, you can enable Fake IP and refresh the subscription. For WireGuard and MASQUE, Xray handles port 53 queries sent to the DNS addresses in generated profiles.
 
 ## Update
 

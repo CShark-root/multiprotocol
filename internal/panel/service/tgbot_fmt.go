@@ -31,13 +31,7 @@ func percent(part, total float64) int {
 	return int(math.Round(part / total * 100))
 }
 
-// loadPct — средняя нагрузка в процентах от числа ядер, как в панели.
-func loadPct(s agent.SystemInfo) int {
-	if s.CPUs <= 0 {
-		return 0
-	}
-	return percent(s.Load1, float64(s.CPUs))
-}
+func cpuPct(s agent.SystemInfo) int { return int(math.Round(*s.CPUPercent)) }
 
 func memPct(s agent.SystemInfo) int {
 	return percent(float64(s.MemTotal-s.MemAvailable), float64(s.MemTotal))

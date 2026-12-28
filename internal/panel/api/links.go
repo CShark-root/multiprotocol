@@ -49,6 +49,7 @@ func (s *server) userLinks(w http.ResponseWriter, r *http.Request) {
 	links := []linkDTO{}
 	preview := make([]subscription.Preview, 0, len(inbounds))
 	status := service.StatusOf(u, time.Now())
+	affected, decision := subscription.SingBox144Plan(inbounds, u, s.PublicHost, s.XrayVersion)
 	for _, ib := range inbounds {
 		var link string
 		enabled := ib.Enabled && !subscription.ExcludedByQuota(ib, u)
@@ -56,7 +57,11 @@ func (s *server) userLinks(w http.ResponseWriter, r *http.Request) {
 			link = subscription.Link(ib, u, s.PublicHost)
 		}
 		if status == service.StatusActive || status == service.StatusThrottled {
-			preview = append(preview, subscription.PreviewInbound(ib, u, s.PublicHost, link != ""))
+			row := subscription.PreviewInbound(ib, u, s.PublicHost, link != "")
+			if affected[ib.ID] {
+				row.LegacyReality = decision
+			}
+			preview = append(preview, row)
 		}
 		if enabled {
 			var profile string
@@ -94,10 +99,12 @@ var subTokenRe = regexp.MustCompile(`^[A-Z2-7]{26}$`)
 // separate handler from the panel API: knowing a subscription link must not
 // reveal where the panel lives.
 type SubscriptionDeps struct {
-	SubPath    string
-	Store      *store.Store
-	PublicHost string
-	Decoy      config.DecoyMode
+	XrayVersion func(int64) string
+	Events      *service.Events
+	SubPath     string
+	Store       *store.Store
+	PublicHost  string
+	Decoy       config.DecoyMode
 }
 
 // wantsMihomo — формат Mihomo (Clash) для ?format=clash и приложений на нём:
@@ -179,6 +186,7 @@ func NewSubscription(d SubscriptionDeps) http.Handler {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
 		var body []byte
+		var compatibility string
 		contentType := "text/plain; charset=utf-8"
 		mihomo := wantsMihomo(r)
 		format := r.URL.Query().Get("format")
@@ -215,10 +223,23 @@ func NewSubscription(d SubscriptionDeps) http.Handler {
 				return
 			}
 			if mihomo {
-				body, err = subscription.MihomoConfig(inbounds, u, d.PublicHost, rs.Client)
+				body, err = subscription.MihomoProfile(inbounds, u, d.PublicHost, rs.Client, rs.DNS.Local && rs.DNS.ClientFakeIP)
 				contentType = "text/yaml; charset=utf-8"
 			} else {
-				body, err = subscription.SingBoxConfig(inbounds, u, d.PublicHost, rs.Client)
+				if subscription.ReportsSingBox144(r.UserAgent()) {
+					affected, decision := subscription.SingBox144Plan(inbounds, u, d.PublicHost, d.XrayVersion)
+					compatibility = decision
+					if decision == "filtered" {
+						kept := inbounds[:0]
+						for _, ib := range inbounds {
+							if !affected[ib.ID] {
+								kept = append(kept, ib)
+							}
+						}
+						inbounds = kept
+					}
+				}
+				body, err = subscription.SingBoxProfile(inbounds, u, d.PublicHost, rs.Client, rs.DNS.Local && rs.DNS.ClientFakeIP)
 				contentType = "application/json; charset=utf-8"
 			}
 			if err == subscription.ErrNoCompatibleInbound {
@@ -240,7 +261,7 @@ func NewSubscription(d SubscriptionDeps) http.Handler {
 		ss.Headers(h, u)
 		h.Set("Content-Type", contentType)
 		if _, err := w.Write(body); err == nil {
-			d.Store.LogSubFetch(r.Context(), u.ID, r.UserAgent(), clientIP(r), time.Now())
+			d.recordFetch(r, u, compatibility)
 		}
 	})
 }

@@ -69,7 +69,7 @@ func TestStandaloneNodeReconnect(t *testing.T) {
 	}
 	publish := func(level string) {
 		data := fmt.Sprintf(`{"log":{"loglevel":"%s"},"api":{"tag":"api","listen":"%s","services":["StatsService"]},"stats":{},"outbounds":[{"protocol":"blackhole"}]}`, level, cfg.XrayAPI)
-		nodes.SetDesired(n.ID, cfg.XrayAPI, map[string][]byte{"xray": []byte(data)}, nil, nil)
+		nodes.SetDesired(n.ID, cfg.XrayAPI, nodes.SupportsDNS(n.ID), map[string][]byte{"xray": []byte(data)}, nil, nil)
 	}
 	nodes.SetChanged(func() { publish("warning") })
 	var cmd *exec.Cmd

@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Ban, CalendarPlus, ChevronLeft, ChevronRight, CircleCheck, Clock, Gauge, Pencil, Plus, Power, QrCode, RotateCcw, Search, Trash2, UserPlus } from 'lucide-react'
 import { ApiError, api, type OnlineEntry, type QuotaAction, type ResetPeriod, type User, type UserInput, type UserStatus } from '@/lib/api'
 import { GiB, cn, formatBitrate, formatBytes, formatDate, fromDateInput, toDateInput } from '@/lib/utils'
-import { Badge, Button, Card, Dialog, EmptyState, Field, Input, PageHeader, RowMenu, Select, Switch, UsageRing } from '@/components/ui'
+import { Badge, Button, Card, Dialog, EmptyState, Field, Input, PageHeader, RowMenu, Select, Switch, Tabs, UsageRing } from '@/components/ui'
 import { useNavigate, useSearch } from '@tanstack/react-router'
 import { ShareRow, WireGuardRow } from '@/components/share'
 import { TrafficChart } from '@/components/TrafficChart'
@@ -287,15 +287,18 @@ function exclusion(row: SubscriptionPreviewRow, format: PreviewFormat) {
 function SubscriptionPreview({ rows }: { rows: SubscriptionPreviewRow[] }) {
   const { t } = useTranslation()
   const kindLabel = useKindLabel()
-  const [format, setFormat] = useState<PreviewFormat>('links')
-  const count = rows.filter(row => row[format]).length
+  const [choice, setChoice] = useState<PreviewFormat | 'legacy'>('links')
+  const legacy = choice === 'legacy'
+  const format = choice === 'legacy' ? 'singbox' : choice
+  const included = (row: SubscriptionPreviewRow) => row[format] && !(legacy && row.legacyReality === 'filtered')
+  const count = rows.filter(included).length
   return (
-    <details className="rounded-xl border p-3">
-      <summary className="cursor-pointer text-sm font-medium">{t('connect.preview')}</summary>
-      <Select className="mt-3" aria-label={t('connect.previewFormat')} value={format}
-        onChange={event => setFormat(event.target.value as PreviewFormat)}>
+    <div>
+      <Select className="mt-3" aria-label={t('connect.previewFormat')} value={choice}
+        onChange={event => setChoice(event.target.value as typeof choice)}>
         <option value="links">{t('connect.listFormat')}</option>
         <option value="singbox">sing-box · JSON</option>
+        <option value="legacy">sing-box 1.14.4 · JSON</option>
         <option value="mihomo">Mihomo · Clash</option>
       </Select>
       <p className="mt-3 text-xs text-muted-foreground" role="status">
@@ -304,27 +307,39 @@ function SubscriptionPreview({ rows }: { rows: SubscriptionPreviewRow[] }) {
       <ul className="mt-2 max-h-60 divide-y overflow-auto">
         {rows.map(row => (
           <li key={row.inboundId} className="flex items-start gap-2 py-2 text-sm">
-            {row[format] ? <CircleCheck className="mt-0.5 h-4 w-4 shrink-0 text-success" aria-hidden /> :
+            {included(row) ? <CircleCheck className="mt-0.5 h-4 w-4 shrink-0 text-success" aria-hidden /> :
               <Ban className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />}
             <div className="min-w-0 wrap-anywhere">
               <div>{row.remark || '#' + row.inboundId}</div>
               <div className="text-xs text-muted-foreground">
                 {kindLabel(row.protocol, row.transport)}
+                {legacy && row.legacyReality && ' · ' + t(`connect.compatibility.${row.legacyReality}`)}
                 {!row[format] && ' · ' + t(`connect.excluded.${exclusion(row, format)}`)}
               </div>
             </div>
           </li>
         ))}
       </ul>
-    </details>
+    </div>
   )
 }
+
+type ConnectView = 'subscription' | 'individual' | 'files' | 'preview'
 
 function ConnectDialog({ user, onClose }: { user: User; onClose: () => void }) {
   const { t } = useTranslation()
   const kindLabel = useKindLabel()
-  const links = useQuery({ queryKey: ['users', user.id, 'links'], queryFn: () => api.users.links(user.id) })
+  const links = useQuery({ queryKey: ['users', user.id, 'links'], gcTime: 0, queryFn: () => api.users.links(user.id) })
   const status = links.data?.status ?? user.status
+  const [picked, setPicked] = useState<ConnectView>('subscription')
+  const [format, setFormat] = useState('auto')
+  const views: ConnectView[] = []
+  const connections = links.data?.links ?? []
+  if (connections.some(l => l.protocol !== 'wireguard' && l.inSub)) views.push('subscription')
+  if (connections.some(l => l.protocol !== 'wireguard') || !connections.length) views.push('individual')
+  if (connections.some(l => l.wireguard) || user.amneziaKey) views.push('files')
+  if (links.data?.preview?.length) views.push('preview')
+  const view = views.includes(picked) ? picked : views[0]
   return (
     <Dialog open onClose={onClose} title={t('connect.title', { name: user.name })}>
       {links.isPending ? (
@@ -339,39 +354,41 @@ function ConnectDialog({ user, onClose }: { user: User; onClose: () => void }) {
           {status !== 'active' && status !== 'throttled' && (
             <p className="rounded-xl bg-warning-soft px-3.5 py-2.5 text-sm text-warning">{t('connect.disabledUser')}</p>
           )}
-          {links.data.preview && links.data.preview.length > 0 && <SubscriptionPreview rows={links.data.preview} />}
-          {links.data.links.map((l) => l.wireguard && (
+          {views.length > 1 && <Tabs tabs={views} value={view} onChange={setPicked} label={v => t('connect.views.' + v)} />}
+          {view === 'preview' && links.data.preview && <SubscriptionPreview rows={links.data.preview} />}
+          {view === 'files' && links.data.links.map((l) => l.wireguard && (
             <WireGuardRow key={l.inboundId} name={l.remark} id={l.inboundId} profile={l.wireguard} />
           ))}
-          {links.data.links.some((l) => l.protocol !== 'wireguard') && (() => {
+          {view === 'subscription' && (() => {
             // Which methods each subscription carries, named the way the admin named them.
-            const names = (family: 'xray' | 'singbox' | 'mihomo') => {
+            const matching = (family: 'xray' | 'singbox' | 'mihomo') => {
               const format = family === 'xray' ? 'links' : family
-              if (links.data.preview) return links.data.preview.filter(row => row[format]).map(row => row.remark).join(', ') || '—'
+              if (links.data.preview) return links.data.preview.filter(row => row[format]).map(row => row.remark)
               return links.data.links
                 .filter((l) => l.inSub && l.apps.includes(family) && (family !== 'xray' || l.url))
                 .map((l) => l.remark)
-                .join(', ') || '—'
             }
+            const names = (family: 'xray' | 'singbox' | 'mihomo') => matching(family).join(', ')
             return (
               <div className="space-y-2">
                 <div className="text-sm font-medium">{t('connect.subscriptions')}</div>
                 <p className="-mt-1 text-xs text-muted-foreground">{t('connect.subscriptionsHint')}</p>
                 {links.data.overLan && <p className="rounded-xl bg-accent px-3.5 py-2.5 text-xs text-accent-foreground">{t('connect.overLan')}</p>}
-                <ShareRow label={t('connect.subAny')} hint={t('connect.subAnyHint')} text={links.data.subscriptionUrl} />
-                <details className="rounded-xl border p-3">
-                  <summary className="cursor-pointer text-xs font-medium text-muted-foreground">{t('connect.subPerApp')}</summary>
-                  <div className="mt-2 space-y-2">
-                    <ShareRow label={t('connect.subXray')} hint={t('connect.subXrayHint', { list: names('xray') })} text={links.data.xrayUrl} />
-                    <ShareRow label={t('connect.subSingbox')} hint={t('connect.subSingboxHint', { list: names('singbox') })} text={links.data.singboxUrl} />
-                    <ShareRow label={t('connect.subClash')} hint={t('connect.subClashHint', { list: names('mihomo') })} text={links.data.clashUrl} />
-                  </div>
-                </details>
+                <Select aria-label={t('connect.previewFormat')} value={format} onChange={e => setFormat(e.target.value)}>
+                  <option value="auto">{t('connect.subAny')}</option>
+                  <option value="xray">{t('connect.subXray')}</option>
+                  <option value="singbox">{t('connect.subSingbox')}</option>
+                  <option value="mihomo">{t('connect.subClash')}</option>
+                </Select>
+                {format === 'auto' ? <ShareRow label={t('connect.subAny')} hint={t('connect.subAnyHint')} text={links.data.subscriptionUrl} />
+                  : !matching(format as 'xray' | 'singbox' | 'mihomo').length ? <p role="status" className="text-sm text-muted-foreground">{t('connect.emptyFormat')}</p>
+                  : format === 'xray' ? <ShareRow label={t('connect.subXray')} hint={t('connect.subXrayHint', { list: names('xray') })} text={links.data.xrayUrl} />
+                  : format === 'singbox' ? <ShareRow label={t('connect.subSingbox')} hint={t('connect.subSingboxHint', { list: names('singbox') })} text={links.data.singboxUrl} />
+                  : <ShareRow label={t('connect.subClash')} hint={t('connect.subClashHint', { list: names('mihomo') })} text={links.data.clashUrl} />}
               </div>
             )
           })()}
-          {(links.data.links.length === 0 || links.data.links.some((l) => l.protocol !== 'wireguard')) && <details className="border-t pt-3">
-            <summary className="cursor-pointer text-sm font-medium">{t('connect.links')}</summary>
+          {view === 'individual' && <div>
             <p className="mb-2 mt-1 text-xs text-muted-foreground">{t('connect.linksHint')}</p>
             {links.data.links.length === 0 ? (
               <p className="text-sm text-muted-foreground">{t('connect.noLinks')}</p>
@@ -403,8 +420,8 @@ function ConnectDialog({ user, onClose }: { user: User; onClose: () => void }) {
                 })}
               </div>
             )}
-          </details>}
-          {user.amneziaKey && (
+          </div>}
+          {view === 'files' && user.amneziaKey && (
             <div>
               <div className="text-sm font-medium">Amnezia</div>
               <p className="mb-2 text-xs text-muted-foreground">{t('connect.amneziaHint')}</p>
@@ -792,31 +809,77 @@ function appName(ua: string) {
   return ua.split(/[\s;(]/)[0].slice(0, 40)
 }
 
-// SubFetches — когда и каким приложением пользователь обновлял подписку.
+
 function SubFetches({ userId }: { userId: number }) {
   const { t, i18n } = useTranslation()
-  const q = useQuery({ queryKey: ['sub-fetches', userId], queryFn: () => api.users.fetches(userId) })
-  const list = q.data ?? []
+  const qc = useQueryClient()
+  const key = ['subscription-devices', userId]
+  const devices = useQuery({ queryKey: key, queryFn: () => api.users.devices(userId), refetchInterval: 30_000 })
+  const history = useQuery({ queryKey: ['sub-fetches', userId], queryFn: () => api.users.fetches(userId), refetchInterval: 30_000 })
+  const [limit, setLimit] = useState<string | null>(null)
+  const save = useMutation({
+    mutationFn: (patch: { limit: number } | { id: number; trusted: boolean }) => api.users.updateDevices(userId, patch),
+    onSuccess: (data, patch) => {
+      qc.setQueryData(key, data)
+      if ('limit' in patch) setLimit(null)
+    },
+  })
+  const list = devices.data?.devices ?? []
+  const max = devices.data?.limit ?? 0
+  const stamp = (date: string) => new Date(date).toLocaleString(i18n.language, { dateStyle: 'short', timeStyle: 'short' })
+  const valid = limit !== null && /^\d+$/.test(limit) && Number(limit) <= 64
   return (
-    <div className="rounded-lg border p-3.5 text-sm">
-      <div className="font-medium">{t('users.fetches')}</div>
-      {!q.isSuccess ? <QueryNotice query={q} /> : list.length === 0 ? (
-        <p className="mt-1 text-xs text-muted-foreground">{t('users.fetchesNone')}</p>
-      ) : (
-        <ul className="mt-1.5 space-y-1 text-xs">
-          {list.slice(0, 2).map((f, i) => (
-            <li key={i} className="flex flex-wrap justify-between gap-x-3 text-muted-foreground">
-              <span>
-                <span className="font-medium text-foreground">{appName(f.app)}</span> · {f.ip}
-              </span>
-              <span className="tabular-nums" title={f.app}>
-                {new Date(f.at).toLocaleString(i18n.language)}
-              </span>
+    <section className="min-w-0 rounded-lg border p-3.5 text-sm">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="font-medium">{t('users.devices')}</h3>
+        {devices.data && <Badge tone={max && list.length > max ? 'warning' : 'muted'}>{list.length}{max ? ' / ' + max : ''}</Badge>}
+      </div>
+      <p className="mt-1 text-xs text-muted-foreground">{t('users.devicesHint')}</p>
+      {!devices.isSuccess ? <QueryNotice query={devices} /> : <>
+        {max > 0 && list.length > max && <p className="mt-2 text-xs font-medium">{t('users.limitExceeded')}</p>}
+        {list.length === 64 && <p className="mt-2 text-xs">{t('users.devicesFull')}</p>}
+        <ul className="mt-2 max-h-64 divide-y overflow-auto">
+          {list.map(d => (
+            <li key={d.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+              <div className="min-w-0 [overflow-wrap:anywhere]">
+                <div className="font-medium">{[d.model, d.os, d.app].filter(Boolean).join(' · ') || t('users.unknownDevice')} <span className="text-xs text-muted-foreground">#{d.id}</span></div>
+                {d.core && d.core !== d.app && <div className="text-xs">{d.core}</div>}
+                {d.compatibility && <p className="mt-1 text-xs font-medium">{t(`connect.compatibility.${d.compatibility}`)}</p>}
+                <div className="mt-1 text-xs text-muted-foreground">{t('users.firstSeen')} {stamp(d.firstSeen)} · {t('users.lastSeen')} {stamp(d.lastSeen)}</div>
+              </div>
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs">
+                <input type="checkbox" className="accent-primary" checked={d.trusted} disabled={save.isPending}
+                  onChange={e => save.mutate({ id: d.id, trusted: e.target.checked })} />
+                {t('users.trusted')}
+              </label>
             </li>
           ))}
         </ul>
-      )}
-    </div>
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <label className="inline-flex items-center gap-2 text-xs">
+            {t('users.deviceLimit')}
+            <Input type="number" min={0} max={64} className="w-20" value={limit ?? max} disabled={save.isPending} onChange={e => setLimit(e.target.value)} />
+          </label>
+          {limit !== null && <Button size="sm" disabled={!valid || save.isPending} onClick={() => save.mutate({ limit: Number(limit) })}>{t('common.save')}</Button>}
+        </div>
+        <p className="mt-1 text-xs text-muted-foreground">{t('users.limitHint')}</p>
+        {save.isError && <p role="alert" className="mt-1 text-xs text-destructive">{t('common.error')}</p>}
+      </>}
+      <details className="mt-3 border-t pt-3">
+        <summary className="cursor-pointer font-medium">{t('users.fetches')}{history.data && ' (' + history.data.length + ')'}</summary>
+        {!history.isSuccess ? <QueryNotice query={history} /> : history.data.length === 0 ?
+          <p className="mt-1 text-xs text-muted-foreground">{t('users.fetchesNone')}</p> :
+          <ul className="mt-2 max-h-60 divide-y overflow-auto text-xs">
+            {history.data.map((f, i) => (
+              <li key={i} className="py-2 [overflow-wrap:anywhere]">
+                <div>{[f.client.model, f.client.os, f.client.app || appName(f.app), f.client.core !== f.client.app && f.client.core].filter(Boolean).join(' · ')}</div>
+                {f.client.compatibility && <p className="mt-1 font-medium">{t(`connect.compatibility.${f.client.compatibility}`)}</p>}
+                <div className="mt-1 text-muted-foreground">{stamp(f.at)} · {f.ip} · {f.client.identified ? 'HWID' : t('users.noId')}</div>
+              </li>
+            ))}
+          </ul>}
+      </details>
+    </section>
   )
 }
 

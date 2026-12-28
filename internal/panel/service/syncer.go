@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -15,6 +16,7 @@ import (
 	"panel/internal/amnezia"
 	"panel/internal/nethelper"
 	"panel/internal/panel/compile"
+	"panel/internal/panel/localdns"
 	"panel/internal/panel/routing"
 	"panel/internal/panel/store"
 )
@@ -24,6 +26,7 @@ import (
 // pushes freshly compiled configs to the agent. Applying is idempotent, so
 // an unchanged state costs nothing.
 type Syncer struct {
+	localDNS localdns.Server
 	store    *store.Store
 	agent    *agent.Agent
 	events   *Events
@@ -103,7 +106,12 @@ func (s *Syncer) Trigger() {
 	}
 }
 
+func (s *Syncer) InspectDNS(name string) string { return s.localDNS.Inspect(name) }
+
+func (s *Syncer) DNSStats() localdns.Stats { return s.localDNS.Stats() }
+
 func (s *Syncer) Run(ctx context.Context) {
+	defer s.localDNS.Close()
 	var settings TrafficSettings
 	if _, err := s.store.GetSetting(ctx, TrafficSettingsKey, &settings); err != nil {
 		s.log.Warn("load traffic settings", "err", err)
@@ -301,6 +309,17 @@ func (s *Syncer) apply(ctx context.Context) error {
 }
 
 func (s *Syncer) applyLocal(ctx context.Context, inbounds []store.Inbound, active []store.User, rt compile.Routing) error {
+	if rt.DNS.Local {
+		if s.routing != nil {
+			s.localDNS.Dir = s.routing.GeoDir()
+		}
+		port, release, err := s.localDNS.Reserve()
+		if err != nil {
+			return fmt.Errorf("local DNS: %w", err)
+		}
+		defer release()
+		rt.DNS.LocalPort = port
+	}
 	// Один 443 на Reality Xray и sing-box — через распределитель по SNI.
 	inbounds, sniCfg, err := compile.SharePorts(inbounds, rt, s.apiAddr, s.panelPort)
 	if err != nil {
@@ -318,9 +337,17 @@ func (s *Syncer) applyLocal(ctx context.Context, inbounds []store.Inbound, activ
 	if err != nil {
 		return err
 	}
+	if rt.DNS.Local {
+		if _, err := s.localDNS.Configure(rt.DNS, rt.Sites["category-ads-all"]); err != nil {
+			return fmt.Errorf("local DNS: %w", err)
+		}
+	}
 	err = s.agent.Apply(ctx, agent.NodeState{Configs: map[string][]byte{
 		"xray": xrayCfg, "hysteria": hyCfg, "singbox": sbCfg, "sniproxy": sniCfg,
 	}})
+	if err == nil && !rt.DNS.Local {
+		s.localDNS.Close()
+	}
 	s.applyHops(ctx, inbounds)
 	s.applySpeeds(ctx, active)
 	return err
@@ -444,7 +471,18 @@ func (s *Syncer) applyNodes(nodes []store.Node, all []store.Inbound, active []st
 		if api == "" {
 			continue
 		}
-		srt := nrt.ForServer(strconv.FormatInt(node.ID, 10), node.Host, hostOf)
+		nodeRouting := nrt
+		var dnsConfig []byte
+		supportsDNS := s.nodes.SupportsDNS(node.ID)
+		if rt.DNS.Local && supportsDNS {
+			nodeRouting.DNS = rt.DNS
+			nodeRouting.DNS.LocalPort = localdns.NodePort
+			// Only resolver settings travel to the agent. Its journal stays off.
+			d := nodeRouting.DNS
+			d.QueryLog = false
+			dnsConfig, _ = json.Marshal(d)
+		}
+		srt := nodeRouting.ForServer(strconv.FormatInt(node.ID, 10), node.Host, hostOf)
 		ibs, sniCfg, err := compile.SharePorts(onNode(all, node.ID), srt, api)
 		if err != nil {
 			failures = append(failures, fmt.Errorf("node %d (%s): allocate ports: %w", node.ID, node.Name, err))
@@ -457,7 +495,11 @@ func (s *Syncer) applyNodes(nodes []store.Node, all []store.Inbound, active []st
 			failures = append(failures, fmt.Errorf("node %d (%s): compile config: %w", node.ID, node.Name, err))
 			continue
 		}
-		s.nodes.SetDesired(node.ID, api, map[string][]byte{"xray": xr, "hysteria": hy, "singbox": sb, "sniproxy": sniCfg}, files, speedLimits(active))
+		configs := map[string][]byte{"xray": xr, "hysteria": hy, "singbox": sb, "sniproxy": sniCfg}
+		if dnsConfig != nil {
+			configs["localdns"] = dnsConfig
+		}
+		s.nodes.SetDesired(node.ID, api, supportsDNS, configs, files, speedLimits(active))
 	}
 	return errors.Join(failures...)
 }

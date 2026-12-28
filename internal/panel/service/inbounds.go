@@ -124,6 +124,7 @@ type InboundInput struct {
 	Target          string // "www.microsoft.com" or "host:port"
 	ServerName      string // SNI for Reality, Hysteria2, TUIC, AnyTLS
 	Fingerprint     string
+	SplitHost       string
 	XHTTPPath       string
 	XHTTPMode       string
 	GRPCServiceName string
@@ -299,6 +300,21 @@ func (s *Inbounds) normalize(ctx context.Context, in InboundInput, cur *store.In
 		if err := s.checkHopPorts(ctx, f, cur); err != nil {
 			return f, err
 		}
+	}
+	if host := strings.ToLower(strings.TrimSpace(in.SplitHost)); host != "" {
+		if f.NodeID != 0 || f.Protocol != "vless" || f.Transport != "xhttp" || !hostnameRe.MatchString(host) || net.ParseIP(host) != nil {
+			return f, validate.Fail("splitHost", "Split-XHTTP requires a local VLESS XHTTP inbound and an upload domain")
+		}
+		if f.Address == "" || strings.EqualFold(host, strings.TrimSuffix(f.Address, ".")) {
+			return f, validate.Fail("address", "Specify the direct server IP or a DNS-only hostname for downloads")
+		}
+		if slices.Contains(f.Settings.Reality.ServerNames, host) {
+			return f, validate.Fail("splitHost", "Upload and Reality SNI must differ")
+		}
+		if x := f.Settings.XHTTP; x.Mode != "auto" && x.Mode != "packet-up" {
+			return f, validate.Fail("xhttpMode", "Split-XHTTP requires auto or packet-up")
+		}
+		f.Settings.SplitHTTP = &store.TLSSettings{SNI: host}
 	}
 	if err := s.checkSharedSNI(ctx, f, cur); err != nil {
 		return f, err
@@ -488,8 +504,23 @@ func fillSecrets(f *store.InboundFields, in InboundInput, cur *store.Inbound, ce
 			return err
 		}
 	}
+	if t := f.Settings.SplitHTTP; t != nil {
+		if f.Settings.XHTTP.Host != "" {
+			return validate.Fail("splitHost", "Clear the expert XHTTP Host before enabling Split-XHTTP")
+		}
+		c := domainCert(certFor, t.SNI, f.NodeID)
+		if c == nil || strings.Contains(c.Issuer, "STAGING") || strings.Contains(c.Issuer, "Fake") {
+			// Preserve an existing direct-only fallback while the admin edits
+			// or disables it. A new hostname still requires a trusted certificate.
+			if old.SplitHTTP == nil || old.SplitHTTP.SNI != t.SNI || old.SplitHTTP.DomainCert {
+				return validate.Fail("splitHost", "A valid domain certificate is required")
+			}
+		} else {
+			t.CertPEM, t.KeyPEM, t.DomainCert = string(c.CertPEM), string(c.KeyPEM), true
+		}
+	}
 	if h := f.Settings.Hysteria; h != nil {
-		if c := domainCert(certFor, h.SNI); c != nil {
+		if c := domainCert(certFor, h.SNI, f.NodeID); c != nil {
 			h.CertPEM, h.KeyPEM, h.PinSHA256, h.DomainCert = string(c.CertPEM), string(c.KeyPEM), "", true
 		} else if old.Hysteria != nil && old.Hysteria.SNI == h.SNI && !old.Hysteria.DomainCert {
 			h.CertPEM, h.KeyPEM, h.PinSHA256 = old.Hysteria.CertPEM, old.Hysteria.KeyPEM, old.Hysteria.PinSHA256
@@ -507,7 +538,7 @@ func fillSecrets(f *store.InboundFields, in InboundInput, cur *store.Inbound, ce
 		}
 	}
 	if t := f.Settings.TLS; t != nil {
-		if c := domainCert(certFor, t.SNI); c != nil {
+		if c := domainCert(certFor, t.SNI, f.NodeID); c != nil {
 			t.CertPEM, t.KeyPEM, t.PinSHA256, t.DomainCert = string(c.CertPEM), string(c.KeyPEM), "", true
 		} else if old.TLS != nil && old.TLS.SNI == t.SNI && !old.TLS.DomainCert {
 			t.CertPEM, t.KeyPEM, t.PinSHA256 = old.TLS.CertPEM, old.TLS.KeyPEM, old.TLS.PinSHA256
@@ -767,6 +798,9 @@ func NewRealityKeys() (privateKey, publicKey string, err error) {
 // redacted drops secrets before settings go to the audit log.
 func redacted(s store.InboundSettings) store.InboundSettings {
 	s.WireGuardSeed = ""
+	if t := s.SplitHTTP; t != nil {
+		s.SplitHTTP = &store.TLSSettings{SNI: t.SNI, DomainCert: t.DomainCert}
+	}
 	if s.Reality != nil {
 		r := *s.Reality
 		r.PrivateKey, r.MLDSA65Seed = "", ""
@@ -822,17 +856,24 @@ func writeAudit(ctx context.Context, st *store.Store, now time.Time, adminID int
 	}
 }
 
-func domainCert(certFor func(string) *domain.Cert, sni string) *domain.Cert {
+func domainCert(certFor func(string) *domain.Cert, sni string, nodeID int64) *domain.Cert {
 	if certFor == nil {
 		return nil
 	}
-	return certFor(sni)
+	c := certFor(sni)
+	// A wildcard private key would let a remote node impersonate every subdomain.
+	if c != nil && c.Wildcard && nodeID != 0 {
+		return nil
+	}
+	return c
 }
 
 // RefreshDomainCerts re-applies certificates after the domain certificate
 // was issued, renewed or removed: inbounds whose SNI is the domain switch to
 // it (or back to a self-signed one).
 func (s *Inbounds) RefreshDomainCerts(ctx context.Context) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	list, err := s.store.ListInbounds(ctx)
 	if err != nil {
 		return err
@@ -842,6 +883,8 @@ func (s *Inbounds) RefreshDomainCerts(ctx context.Context) error {
 		var sni string
 		var wasDomain bool
 		switch {
+		case ib.Settings.SplitHTTP != nil:
+			sni, wasDomain = ib.Settings.SplitHTTP.SNI, ib.Settings.SplitHTTP.DomainCert
 		case ib.Settings.Hysteria != nil:
 			sni, wasDomain = ib.Settings.Hysteria.SNI, ib.Settings.Hysteria.DomainCert
 		case ib.Settings.TLS != nil:
@@ -849,7 +892,7 @@ func (s *Inbounds) RefreshDomainCerts(ctx context.Context) error {
 		default:
 			continue
 		}
-		c := domainCert(s.certFor, sni)
+		c := domainCert(s.certFor, sni, ib.NodeID)
 		if c == nil && !wasDomain {
 			continue
 		}
@@ -865,7 +908,13 @@ func (s *Inbounds) RefreshDomainCerts(ctx context.Context) error {
 			*flag = false
 			return err
 		}
-		if h := f.Settings.Hysteria; h != nil {
+		if split := f.Settings.SplitHTTP; split != nil {
+			t := &store.TLSSettings{SNI: sni}
+			if c != nil && !strings.Contains(c.Issuer, "STAGING") && !strings.Contains(c.Issuer, "Fake") {
+				t.CertPEM, t.KeyPEM, t.DomainCert = string(c.CertPEM), string(c.KeyPEM), true
+			}
+			f.Settings.SplitHTTP = t
+		} else if h := f.Settings.Hysteria; h != nil {
 			hc := *h
 			if err := set(&hc.CertPEM, &hc.KeyPEM, &hc.PinSHA256, &hc.DomainCert); err != nil {
 				return err
@@ -959,6 +1008,12 @@ func (s *Inbounds) checkSharedSNI(ctx context.Context, f store.InboundFields, cu
 	for _, o := range all {
 		if o.NodeID != f.NodeID || o.Port != f.Port || (cur != nil && o.ID == cur.ID) || !sharesPort(f.Protocol, o.Protocol) {
 			continue
+		}
+		if t := o.Settings.SplitHTTP; t != nil && strings.EqualFold(t.SNI, r.ServerNames[0]) {
+			return validate.Fail("target", "SNI used by Split-XHTTP")
+		}
+		if t := f.Settings.SplitHTTP; t != nil && o.Settings.Reality != nil && slices.Contains(o.Settings.Reality.ServerNames, t.SNI) {
+			return validate.Fail("splitHost", "SNI already in use")
 		}
 		if or := o.Settings.Reality; or != nil && slices.ContainsFunc(or.ServerNames, func(n string) bool { return strings.EqualFold(n, r.ServerNames[0]) }) {
 			return validate.Fail("target", fmt.Sprintf("inbound %q on the same port already uses %s; pick another site", o.Remark, r.ServerNames[0]))
