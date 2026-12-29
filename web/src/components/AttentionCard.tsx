@@ -4,7 +4,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { CheckCircle2 } from 'lucide-react'
 import { Card } from './ui'
-import { api, coreVersions, type SystemInfo, type User } from '@/lib/api'
+import { api, coreVersions, type SystemInfo, type UserOverview } from '@/lib/api'
 import { isNewer } from '@/lib/versions'
 
 const releaseInterval = 60 * 60_000
@@ -22,7 +22,7 @@ function Group({ title, count, children }: { title: string; count: number; child
   )
 }
 
-type Props = { users?: User[]; system?: SystemInfo; failed: boolean; onlinePending: boolean; checkedAt: number }
+type Props = { users?: UserOverview; system?: SystemInfo; failed: boolean; onlinePending: boolean; checkedAt: number }
 
 export function AttentionCard({ users, system, failed, onlinePending, checkedAt }: Props) {
   const { t, i18n } = useTranslation()
@@ -37,12 +37,8 @@ export function AttentionCard({ users, system, failed, onlinePending, checkedAt 
   const stopped = system?.localAgent?.cores?.filter(c => !c.running && c.message) ?? []
   const remoteStopped = remote.flatMap(n => !n.online ? [] :
     (n.health?.cores ?? []).filter(c => !c.running && c.message).map(c => ({ node: n, core: c })))
-  const now = Date.now()
-  const expiring = (users ?? []).filter(u => {
-    const until = u.expireAt && Date.parse(u.expireAt)
-    return u.enabled && until && until > now && until <= now + 7 * 86400_000
-  }).sort((a,b) => Date.parse(a.expireAt!) - Date.parse(b.expireAt!))
-  const quota = (users ?? []).filter(u => u.enabled && u.status !== 'expired' && u.trafficLimit > 0 && u.trafficUsed >= u.trafficLimit * 0.9)
+  const expiring = [...(users?.expiring ?? [])].sort((a, b) => Date.parse(a.expireAt) - Date.parse(b.expireAt))
+  const quota = users?.quota ?? []
   const versions = cores.data?.supported ? cores.data.cores ?? [] : []
   const newer = versions.filter(c => !c.error && isNewer(c.latest, c.current))
   const latest = panel.data?.latest?.tag
@@ -75,7 +71,7 @@ export function AttentionCard({ users, system, failed, onlinePending, checkedAt 
         <Group title={t('dashboard.expiringSoon')} count={expiring.length}>
           {expiring.map(u => <Link className={item} key={u.id} to="/users" search={{ user: u.id }}>
             <span className="truncate">{u.name}</span>
-            <time className="shrink-0">{new Date(u.expireAt!).toLocaleDateString(i18n.language)}</time>
+            <time className="shrink-0">{new Date(u.expireAt).toLocaleDateString(i18n.language)}</time>
           </Link>)}
         </Group>
         <Group title={t('dashboard.nearQuota')} count={quota.length}>

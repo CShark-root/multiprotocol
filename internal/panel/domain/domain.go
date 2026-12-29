@@ -28,6 +28,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/acme"
+
+	"panel/internal/shared/privatefile"
 )
 
 const (
@@ -348,7 +350,7 @@ func loadOrCreateKey(path string) (crypto.Signer, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: b}), 0o600); err != nil {
+	if err := privatefile.Write(path, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: b})); err != nil {
 		return nil, err
 	}
 	return key, nil

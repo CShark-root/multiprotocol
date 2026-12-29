@@ -186,7 +186,7 @@ func (s *server) permit(scope string, next http.HandlerFunc) http.HandlerFunc {
 			if status == 0 {
 				status = 500
 			}
-			path := strings.TrimPrefix(chi.RouteContext(r.Context()).RoutePattern(), s.prefix)
+			path := s.logRoute(r)
 			if err := s.Store.SaveTokenUse(ctx, store.TokenUse{TokenID: token.ID, At: now, IP: ip, Method: r.Method, Path: path, Status: status}); err != nil {
 				s.Logger.Warn("token activity write failed", "err", err)
 			}

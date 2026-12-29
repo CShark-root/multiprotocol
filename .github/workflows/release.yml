@@ -23,7 +23,12 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Web
-        run: cd web && npm ci && npm run build
+        working-directory: web
+        run: |
+          npm ci
+          npm audit --include=dev --audit-level=high
+          node --experimental-strip-types --test tests/*.test.mjs
+          npm run build
       - name: Test
         run: go vet ./... && go test ./...
       - name: Build and package

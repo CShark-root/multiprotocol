@@ -14,6 +14,7 @@ import (
 
 	"panel/internal/agent"
 	"panel/internal/nodeproto"
+	"panel/internal/shared/privatefile"
 )
 
 type trafficBatch struct {
@@ -47,18 +48,7 @@ func (a *Agent) save(kind string, value any) error {
 		return err
 	}
 	data = box.Seal(nil, nil, data, []byte(filepath.Base(a.statePath(kind))))
-	f, err := os.CreateTemp(a.dataDir, ".node-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if _, err = f.Write(data); err == nil {
-		err = f.Sync()
-	}
-	if err = errors.Join(err, f.Close()); err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), a.statePath(kind))
+	return privatefile.Write(a.statePath(kind), data)
 }
 
 func (a *Agent) load(kind string, target any) bool {

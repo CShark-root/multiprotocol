@@ -16,6 +16,7 @@ import (
 	"panel/internal/panel/domain"
 	"panel/internal/panel/store"
 	"panel/internal/panel/validate"
+	"panel/internal/shared/privatefile"
 )
 
 const (
@@ -438,11 +439,14 @@ func saveDomainPair(dir string, c *domain.Cert) error {
 	if err := recoverDomainKey(dir); err != nil {
 		return err
 	}
-	pending := filepath.Join(dir, "key.pending")
-	if err := writeFileAtomic(pending, c.KeyPEM, 0600); err != nil {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	if err := writeFileAtomic(filepath.Join(dir, "cert.pem"), c.CertPEM, 0600); err != nil {
+	pending := filepath.Join(dir, "key.pending")
+	if err := privatefile.Write(pending, c.KeyPEM); err != nil {
+		return err
+	}
+	if err := privatefile.Write(filepath.Join(dir, "cert.pem"), c.CertPEM); err != nil {
 		return errors.Join(err, os.Remove(pending))
 	}
 	return os.Rename(pending, filepath.Join(dir, "key.pem"))
@@ -468,16 +472,4 @@ func recoverDomainKey(dir string) error {
 		return os.Remove(pending)
 	}
 	return os.Rename(pending, filepath.Join(dir, "key.pem"))
-}
-
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	tmp := path + ".new"
-	if err := os.WriteFile(tmp, data, perm); err != nil {
-		return err
-	}
-	defer os.Remove(tmp)
-	return os.Rename(tmp, path)
 }

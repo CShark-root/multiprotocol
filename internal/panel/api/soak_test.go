@@ -1,8 +1,11 @@
 package api_test
 
 import (
+	"fmt"
 	"os"
 	"runtime"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -13,9 +16,25 @@ func TestDashboardSoak(t *testing.T) {
 	if os.Getenv("PANEL_SOAK") != "1" {
 		t.Skip("set PANEL_SOAK=1 for the extended dashboard test")
 	}
+	dashboardSoak(t, 120, false)
+}
+
+func dashboardSoak(t *testing.T, rounds int, mixed bool) {
 	c := newClient(t)
 	c.expect(200, "POST", "/api/auth/setup", map[string]string{"username": "admin", "password": "a-long-enough-password"})
-	paths := []string{"users", "inbounds", "nodes", "events?limit=25", "logs?limit=100", "routing/dns/stats"}
+	var extra func(int)
+	if mixed {
+		c.expect(201, "POST", "/api/inbounds", map[string]any{"remark": "primary", "transport": "tcp", "port": freePort(t), "target": "www.microsoft.com"})
+	}
+	var ids []int
+	for i := range 12 {
+		u := c.expect(201, "POST", "/api/users", map[string]any{"name": fmt.Sprintf("device%d", i)})
+		ids = append(ids, int(u["id"].(float64)))
+	}
+	if mixed {
+		extra = mixedRequests(t, c, ids)
+	}
+	paths := []string{"users", "inbounds", "nodes", "events?limit=25", "logs?limit=100", "routing/dns/stats", "access-groups", "integrations", "audit?limit=25"}
 	type sample struct {
 		heap                  int64
 		routines, descriptors int
@@ -27,15 +46,29 @@ func TestDashboardSoak(t *testing.T) {
 		runtime.ReadMemStats(&m)
 		fds, _ := os.ReadDir("/proc/self/fd")
 		s := sample{int64(m.HeapAlloc), runtime.NumGoroutine(), len(fds)}
-		t.Logf("round=%d heapKiB=%d goroutines=%d fds=%d", round, s.heap/1024, s.routines, s.descriptors)
+		var rssKiB int64
+		if data, err := os.ReadFile("/proc/self/statm"); err == nil {
+			if fields := strings.Fields(string(data)); len(fields) >= 2 {
+				pages, _ := strconv.ParseInt(fields[1], 10, 64)
+				rssKiB = pages * int64(os.Getpagesize()) / 1024
+			}
+		}
+		t.Logf("round=%d heapKiB=%d rssKiB=%d goroutines=%d fds=%d", round, s.heap/1024, rssKiB, s.routines, s.descriptors)
 		return s
 	}
 	var start, end sample
-	for round := 1; round <= 120; round++ {
+	for round := 1; round <= rounds; round++ {
 		for _, path := range paths {
 			if status, _ := c.json("GET", "/api/"+path, nil); status != 200 {
 				t.Fatalf("round %d GET %s: %d", round, path, status)
 			}
+		}
+		if mixed {
+			extra(round)
+		}
+		if round%20 == 0 {
+			c.http.CloseIdleConnections()
+			time.Sleep(2 * time.Second)
 		}
 		time.Sleep(500 * time.Millisecond)
 		if round == 10 {

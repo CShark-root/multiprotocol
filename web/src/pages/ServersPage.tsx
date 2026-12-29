@@ -3,10 +3,10 @@ import { useLocation } from '@tanstack/react-router'
 import { versionAtLeast } from '@/lib/versions'
 import { useTranslation } from 'react-i18next'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowUpCircle, CreditCard, Info, KeyRound, Pencil, Plus, RefreshCw, Server, Trash2 } from 'lucide-react'
+import { ArrowUpCircle, CreditCard, Info, KeyRound, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { ApiError, api, extras, type ServerBilling, type ServerNode, type SystemInfo } from '@/lib/api'
 import { formatBitrate, formatBytes, formatDuration, formatCPU } from '@/lib/utils'
-import { Badge, Button, Card, Dialog, EmptyState, Field, Input, PageHeader } from '@/components/ui'
+import { Badge, Button, Card, Dialog, Field, Input, PageHeader } from '@/components/ui'
 import { CopyButton } from '@/components/share'
 import { HistoryButton } from '@/components/ServerHistory'
 
@@ -63,10 +63,8 @@ export function ServersPage() {
           />
         ))}
       </div>
-      {nodes.data?.length === 0 && (
-        <Card className="mt-4">
-          <EmptyState icon={<Server className="h-6 w-6" />} title={t('servers.emptyTitle')} text={t('servers.emptyText')} />
-        </Card>
+      {nodes.isSuccess && nodes.data.length === 0 && (
+        <p className="mt-4 text-sm text-muted-foreground">{t('servers.emptyTitle')}</p>
       )}
       {adding && <NodeDialog onClose={() => setAdding(false)} onCreated={(name, cmd) => setCommand({ name, command: cmd })} />}
       {editing && <NodeDialog node={editing} onClose={() => setEditing(null)} />}

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"panel/internal/shared/privatefile"
 )
 
 // HandlerService can change routing and listeners. Never expose it on TCP,
@@ -125,13 +127,23 @@ func (a *Adapter) tryLive(ctx context.Context, old, next []byte) bool {
 	if !ok || !reflect.DeepEqual(before, after) {
 		return false
 	}
+	// Xray can keep authenticated streams alive after rmu. Check every
+	// listener before adding any users: if even one needs a revocation or
+	// key rotation, restart immediately instead of waiting for live RPCs.
+	for tag, list := range prev {
+		for email, current := range list {
+			if !reflect.DeepEqual(current, want[tag][email]) {
+				return false
+			}
+		}
+	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	ins, _ := after["inbounds"].([]any)
 	for _, v := range ins {
 		in, _ := v.(object)
 		tag, _ := in["tag"].(string)
-		if want[tag] == nil || reflect.DeepEqual(prev[tag], want[tag]) {
+		if len(prev[tag]) == len(want[tag]) {
 			continue
 		}
 		if !a.updateUsers(ctx, in, tag, prev[tag], want[tag]) {
@@ -143,16 +155,9 @@ func (a *Adapter) tryLive(ctx context.Context, old, next []byte) bool {
 
 func (a *Adapter) updateUsers(ctx context.Context, in object, tag string, old, want clients) bool {
 	server := "--server=unix://" + a.socket
-	// Xray can keep authenticated streams alive after rmu, even when
-	// statsonlineiplist is empty. Restart on revocation or key rotation.
 	var add []object
-	for k, u := range old {
-		if !reflect.DeepEqual(u, want[k]) {
-			return false
-		}
-	}
 	for k, u := range want {
-		if !reflect.DeepEqual(u, old[k]) {
+		if _, exists := old[k]; !exists {
 			add = append(add, u)
 		}
 	}
@@ -164,7 +169,7 @@ func (a *Adapter) updateUsers(ctx context.Context, in object, tag string, old, w
 		}
 		path := filepath.Join(filepath.Dir(a.socket), "add.json")
 		defer os.Remove(path)
-		if os.WriteFile(path, data, 0600) != nil {
+		if privatefile.Write(path, data) != nil {
 			return false
 		}
 		if _, err := a.runner.Run(ctx, 3*time.Second, "api", "adu", server, path); err != nil {

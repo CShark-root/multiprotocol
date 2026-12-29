@@ -14,6 +14,29 @@ import (
 	"panel/internal/panel/store"
 )
 
+func TestJournalBurstRetention(t *testing.T) {
+	st, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "burst.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	h := NewHub(st)
+	for _, msg := range []string{"old", "keep", "latest"} {
+		h.publish(store.LogEntry{TS: time.Now(), Source: "panel", Level: "error", Msg: msg})
+	}
+	// Drain immediately, without waiting for an hourly cleanup.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	h.run(ctx, 2)
+	rows, err := st.QueryLogs(t.Context(), store.LogFilter{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 || rows[0].Msg != "latest" || rows[1].Msg != "keep" {
+		t.Fatalf("unexpected retained logs: %+v", rows)
+	}
+}
+
 func TestJournalRetry(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

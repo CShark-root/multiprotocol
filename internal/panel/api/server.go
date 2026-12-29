@@ -280,14 +280,23 @@ func (s *server) checkWrites(next http.Handler) http.Handler {
 	})
 }
 
+// Use only registered route patterns, even for rejected or unknown URLs.
+// Neither the panel prefix nor user-supplied path segments belong in logs.
+func (s *server) logRoute(r *http.Request) string {
+	if route := chi.RouteContext(r.Context()); route != nil {
+		if path, ok := strings.CutPrefix(route.RoutePattern(), s.prefix); ok && strings.HasPrefix(path, "/api/") {
+			return path
+		}
+	}
+	return "/api/*"
+}
+
 func (s *server) logRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
 		next.ServeHTTP(ww, r)
-		// Log the path without the secret prefix: logs end up in places
-		// (journal, the panel's own log viewer) the URL should not.
-		path := strings.TrimPrefix(r.URL.Path, s.prefix)
+		path := s.logRoute(r)
 		if path == "/api/health" {
 			return
 		}

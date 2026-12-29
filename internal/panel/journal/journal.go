@@ -41,6 +41,11 @@ func NewHub(st *store.Store) *Hub {
 
 // Run writes entries to the database in batches and prunes old ones.
 func (h *Hub) Run(ctx context.Context) {
+	h.run(ctx, keepRows)
+}
+
+func (h *Hub) run(ctx context.Context, maxRows int) {
+	written := 0
 	flush := time.NewTicker(time.Second)
 	prune := time.NewTicker(time.Hour)
 	defer flush.Stop()
@@ -63,10 +68,19 @@ func (h *Hub) Run(ctx context.Context) {
 			return
 		}
 		retry = false
+		// During a log storm, enforce retention before the hourly sweep.
+		// Count only committed batches and never retry a write on cleanup failure.
+		written += len(batch)
+		if written >= min(10_000, maxRows) {
+			written = 0
+			if err := h.store.PruneLogs(context.Background(), keepFor, maxRows, time.Now()); err != nil {
+				fmt.Fprintln(os.Stderr, "journal: log cleanup failed:", err)
+			}
+		}
 		clear(batch)
 		batch = batch[:0]
 	}
-	h.prune()
+	h.prune(maxRows)
 	for {
 		select {
 		case <-ctx.Done():
@@ -91,15 +105,15 @@ func (h *Hub) Run(ctx context.Context) {
 		case <-flush.C:
 			write()
 		case <-prune.C:
-			h.prune()
+			h.prune(maxRows)
 		}
 	}
 }
 
-func (h *Hub) prune() {
+func (h *Hub) prune(maxRows int) {
 	now := time.Now()
 	ctx := context.Background()
-	if err := errors.Join(h.store.PruneLogs(ctx, keepFor, keepRows, now), h.store.PruneEvents(ctx, eventsKeep, now), h.store.PruneTrafficDaily(ctx, now.Local().AddDate(0, 0, -trafficDays).Format(time.DateOnly))); err != nil {
+	if err := errors.Join(h.store.PruneLogs(ctx, keepFor, maxRows, now), h.store.PruneEvents(ctx, eventsKeep, now), h.store.PruneTrafficDaily(ctx, now.Local().AddDate(0, 0, -trafficDays).Format(time.DateOnly))); err != nil {
 		fmt.Fprintln(os.Stderr, "journal: cleanup failed:", err)
 	}
 }

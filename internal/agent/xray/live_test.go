@@ -26,6 +26,23 @@ func TestLiveDiff(t *testing.T) {
 	}
 }
 
+func TestLivePreflightAcrossListeners(t *testing.T) {
+	// No runner: the first listener must not reach adu while the second
+	// listener is revoking or rotating an existing credential.
+	a := Adapter{socket: "/test"}
+	cfg := func(first, second string) []byte {
+		return []byte(fmt.Sprintf(`{"api":{"listen":"/test"},"inbounds":[
+			{"tag":"in-1","protocol":"vless","settings":{"clients":[%s]}},
+			{"tag":"in-2","protocol":"vless","settings":{"clients":[%s]}}]}`, first, second))
+	}
+	const user = `{"email":"u1","id":"one"}`
+	for _, next := range []string{"", `{"email":"u1","id":"changed"}`} {
+		if a.tryLive(t.Context(), cfg("", user), cfg(user, next)) {
+			t.Fatal("mixed grant and revocation applied live")
+		}
+	}
+}
+
 // Set XRAY_LIVE_BIN to run against a real local core, with no external network.
 func TestLiveCore(t *testing.T) {
 	bin := os.Getenv("XRAY_LIVE_BIN")

@@ -1,8 +1,32 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
 )
+
+func TestSaveIgnoresOldTemporaryFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, FileName)
+	if err := os.WriteFile(path+".tmp", []byte("old"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Save(dir, Config{BasePath: "test-panel"}); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(path + ".tmp"); err != nil || string(b) != "old" {
+		t.Fatal("reused old temporary file")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
+		t.Errorf("panel config permissions %o", info.Mode().Perm())
+	}
+}
 
 func TestLoadOrCreateGeneratesAndPersists(t *testing.T) {
 	dir := t.TempDir()

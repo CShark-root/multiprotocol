@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Boxes, Download, Info, Link2, Pencil, Plus, ScrollText, Shield, Trash2 } from 'lucide-react'
-import { ApiError, api, type AmneziaClient, type AmneziaContainer, type AmneziaLink, type User } from '@/lib/api'
+import { ApiError, api, type AmneziaClient, type AmneziaContainer, type AmneziaLink, type UserOption } from '@/lib/api'
 import { formatBytes, formatDuration } from '@/lib/utils'
 import { Badge, Button, Card, Dialog, EmptyState, Field, Input, PageHeader, Select } from '@/components/ui'
 import { ShareRow } from '@/components/share'
@@ -37,7 +37,7 @@ export function AmneziaPage() {
   const { t } = useTranslation()
   const q = useQuery({ queryKey: ['amnezia'], queryFn: api.amnezia.status, refetchInterval: 10_000 })
   const [logsOf, setLogsOf] = useState<string | null>(null)
-  const users = useQuery({ queryKey: ['users'], queryFn: api.users.list })
+  const users = useQuery({ queryKey: ['users', 'options'], queryFn: api.users.options, gcTime: 0 })
   const st = q.data?.status
 
   return (
@@ -75,7 +75,7 @@ export function AmneziaPage() {
   )
 }
 
-function ContainerCard({ c, links, users, onLogs }: { c: AmneziaContainer; links: AmneziaLink[]; users: User[]; onLogs: () => void }) {
+function ContainerCard({ c, links, users, onLogs }: { c: AmneziaContainer; links: AmneziaLink[]; users: UserOption[]; onLogs: () => void }) {
   const [adding, setAdding] = useState(false)
   const [action, setAction] = useState<{ client: AmneziaClient; mode: 'rename' | 'remove' | 'link' } | null>(null)
   // Чей клиент: пользователь панели, к которому он привязан.
@@ -225,7 +225,7 @@ function LogsDialog({ name, onClose }: { name: string; onClose: () => void }) {
 function AddClientDialog({ container, onClose }: { container: string; onClose: () => void }) {
   const { t } = useTranslation()
   const qc = useQueryClient()
-  const users = useQuery({ queryKey: ['users'], queryFn: api.users.list })
+  const users = useQuery({ queryKey: ['users', 'options'], queryFn: api.users.options, gcTime: 0 })
   const [name, setName] = useState('')
   const [userId, setUserId] = useState(0)
   const add = useMutation({
@@ -347,7 +347,7 @@ function ClientActionDialog({ container, client, mode, onClose }: { container: s
 
 // LinkDialog привязывает клиента к пользователю: его срок и лимит трафика
 // начинают действовать и на этого клиента, трафик идёт в его статистику.
-function LinkDialog({ container, client, users, current, onClose }: { container: string; client: AmneziaClient; users: User[]; current: number; onClose: () => void }) {
+function LinkDialog({ container, client, users, current, onClose }: { container: string; client: AmneziaClient; users: UserOption[]; current: number; onClose: () => void }) {
   const { t } = useTranslation()
   const qc = useQueryClient()
   const [userId, setUserId] = useState(current)

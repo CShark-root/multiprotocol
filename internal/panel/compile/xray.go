@@ -43,14 +43,31 @@ var xrayProtocols = map[string]bool{"wireguard": true, "vless": true, "trojan": 
 // inboundUsers filters credentials, not just subscription links. Keep the
 // input slice intact: the same users can have different rights on each port.
 func inboundUsers(users []store.User, id int64) []store.User {
+	return filterUsers(users, func(u store.User) bool { return u.CanAccess(id) })
+}
+
+// Only enabled listeners on this node count. Hiding a link in a subscription
+// does not remove access to the listener.
+func hasInbound(u store.User, inbounds []store.Inbound, protocols map[string]bool) bool {
+	for i := range inbounds {
+		ib := &inbounds[i]
+		if ib.Enabled && protocols[ib.Protocol] && u.CanAccess(ib.ID) {
+			return true
+		}
+	}
+	return false
+}
+
+// Preserve the input order and avoid a copy when everyone matches.
+func filterUsers(users []store.User, keep func(store.User) bool) []store.User {
 	for i, u := range users {
-		if u.CanAccess(id) {
+		if keep(u) {
 			continue
 		}
 		out := make([]store.User, i, len(users)-1)
 		copy(out, users[:i])
 		for _, other := range users[i+1:] {
-			if other.CanAccess(id) {
+			if keep(other) {
 				out = append(out, other)
 			}
 		}
@@ -150,7 +167,7 @@ func Xray(inbounds []store.Inbound, users []store.User, apiAddr string, rt Routi
 		})
 		rules = append(rules, map[string]any{"inboundTag": []string{in}, "outboundTag": c.Tag})
 	}
-	limited := limitedUsers(users)
+	limited := limitedUsers(users, inbounds, len(rt.Groups) > 0)
 	needIP := false
 	// Received cascades terminate here. Apply global blocks before allowing egress.
 	if len(rt.Cascades) > 0 {
@@ -220,7 +237,7 @@ func Xray(inbounds []store.Inbound, users []store.User, apiAddr string, rt Routi
 			},
 		},
 		"inbounds":  ins,
-		"outbounds": xrayOutbounds(rt, users),
+		"outbounds": xrayOutbounds(rt, limited),
 		"routing":   map[string]any{"domainStrategy": domainStrategy, "rules": rules},
 	}
 	if len(tunnelDNS) > 0 {
@@ -237,7 +254,7 @@ func Xray(inbounds []store.Inbound, users []store.User, apiAddr string, rt Routi
 
 // xrayOutbounds lists the outbounds with the final one first: Xray sends
 // whatever no rule matched to the first outbound.
-func xrayOutbounds(rt Routing, users []store.User) []any {
+func xrayOutbounds(rt Routing, limited []store.User) []any {
 	direct := map[string]any{"tag": routing.Direct, "protocol": "freedom"}
 	if s := freedomStrategy(rt.DNS); s != "" {
 		direct["streamSettings"] = map[string]any{"sockopt": map[string]any{"domainStrategy": s}}
@@ -301,7 +318,7 @@ func xrayOutbounds(rt Routing, users []store.User) []any {
 		outs = append(outs, o)
 	}
 	base := append([]any(nil), outs...)
-	for _, u := range limitedUsers(users) {
+	for _, u := range limited {
 		for _, original := range base {
 			o := maps.Clone(original.(map[string]any))
 			kind := o["tag"].(string)

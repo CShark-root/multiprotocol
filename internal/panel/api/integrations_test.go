@@ -76,6 +76,21 @@ func TestIntegrationScopes(t *testing.T) {
 	if len(meta["tokens"].([]any)) != 4 || len(meta["usage"].([]any)) < 10 {
 		t.Fatal("incomplete integration log")
 	}
+	var granted, denied int
+	for _, row := range meta["usage"].([]any) {
+		use := row.(map[string]any)
+		if use["path"] == "/api/v1/users/{id}/links" {
+			switch int(use["status"].(float64)) {
+			case 200:
+				granted++
+			case 403:
+				denied++
+			}
+		}
+	}
+	if granted != 1 || denied != 2 {
+		t.Fatalf("unexpected link access history: granted=%d denied=%d", granted, denied)
+	}
 	_, data := c.json("GET", "/api/integrations", nil)
 	if bytes.Contains(data, []byte(reader)) || bytes.Contains(data, []byte(c.url)) {
 		t.Fatal("leaked credential")

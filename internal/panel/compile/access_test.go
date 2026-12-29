@@ -11,6 +11,44 @@ import (
 	"panel/internal/panel/store"
 )
 
+func TestUnrelatedUserConfigStability(t *testing.T) {
+	disabled := sbInbound()
+	disabled.ID, disabled.Enabled = 3, false
+	ibs := []store.Inbound{inbound(1, "tcp"), sbInbound(), disabled}
+	build := func(users ...store.User) (string, string) {
+		t.Helper()
+		x, err := Xray(ibs, users, "127.0.0.1:19090", DefaultRouting())
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := SingBox(ibs, users, DefaultRouting())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(x), string(s)
+	}
+	base := store.User{ID: 1, UUID: "existing"}
+	x0, s0 := build(base)
+	other := store.User{ID: 2, UUID: "extra-user", SpeedLimitMbps: 10, GroupIDs: []int64{7}, AllowedInboundIDs: []int64{3, 42}}
+	if x, s := build(base, other); x != x0 || s != s0 {
+		t.Fatal("disabled or remote listener changed local configs")
+	}
+	other.GroupIDs, other.AllowedInboundIDs = nil, nil
+	other.DeniedInboundIDs = []int64{1, 9}
+	if x, s := build(base, other); x != x0 || s != s0 {
+		t.Fatal("denied user changed local configs")
+	}
+	other.DeniedInboundIDs = []int64{9}
+	other.SubHidden = []int64{1}
+	if x, s := build(base, other); s != s0 || !strings.Contains(x, "speed-u2") || !strings.Contains(x, other.UUID) {
+		t.Fatal("hidden Xray listener must retain access and speed limit only on Xray")
+	}
+	other.DeniedInboundIDs = []int64{1}
+	if x, s := build(base, other); x != x0 || !strings.Contains(s, "direct-u2") || !strings.Contains(s, other.UUID) {
+		t.Fatal("access and speed limit should move to sing-box")
+	}
+}
+
 func TestPerInboundCredentials(t *testing.T) {
 	// Split users between instances. The third user belongs to an empty group.
 	users := []store.User{

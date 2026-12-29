@@ -6,7 +6,7 @@ import { ArrowDown, ArrowUp, Clock, Cpu, Gauge, MemoryStick, Power, RotateCw, Wi
 import { ApiError, api } from '@/lib/api'
 import { formatBitrate, formatBytes, formatDuration, formatCPU } from '@/lib/utils'
 import { Badge, Button, Card, Dialog, Field, Input, PageHeader, Ring } from '@/components/ui'
-import type { User } from '@/lib/api'
+import type { UserOverview, UserStatus } from '@/lib/api'
 import { DashboardTraffic } from '@/components/DashboardTraffic'
 import { AttentionCard } from '@/components/AttentionCard'
 import { HistoryButton } from '@/components/ServerHistory'
@@ -28,7 +28,7 @@ export function DashboardPage() {
   const { t, i18n } = useTranslation()
   const { admin } = useRouteContext({ from: '/_app' })
   const system = useQuery({ queryKey: ['system'], queryFn: api.system, refetchInterval: 5_000 })
-  const users = useQuery({ queryKey: ['users'], queryFn: api.users.list, refetchInterval: 60_000 })
+  const users = useQuery({ queryKey: ['users', 'overview'], queryFn: api.users.overview, refetchInterval: 60_000 })
   const online = useQuery({ queryKey: ['online'], queryFn: api.online, refetchInterval: 10_000 })
   const onlinePartial = online.data?.partial === true
   const count = online.data?.entries.length
@@ -40,7 +40,7 @@ export function DashboardPage() {
   const sys = agent?.system.memTotal ? agent.system : undefined
   const unavailable = system.isPending ? t('common.loading') : system.isError ? t('common.error')
     : t(agent ? 'dashboard.metricsMissing' : 'dashboard.noAgent')
-  const activeUsers = users.data?.filter((u) => u.status === 'active' || u.status === 'throttled').length ?? 0
+  const activeUsers = (users.data?.counts.active ?? 0) + (users.data?.counts.throttled ?? 0)
   const lng = i18n.language
 
   return (
@@ -64,7 +64,7 @@ export function DashboardPage() {
             icon={<Wifi className="h-4 w-4" />}
             label={t('dashboard.online')}
             value={onlineCount}
-            hint={online.isError || users.isError ? t('common.error') : onlinePartial ? t('dashboard.partialOnline') : users.data ? t('dashboard.onlineHint', { count: users.data.length, active: activeUsers }) : undefined}
+            hint={online.isError || users.isError ? t('common.error') : onlinePartial ? t('dashboard.partialOnline') : users.data ? t('dashboard.onlineHint', { count: users.data.total, active: activeUsers }) : undefined}
           />
         </Link>
         <HistoryButton metric="rx">
@@ -327,10 +327,10 @@ function Row({ label, value, hint, warn }: { label: string; value: string; hint?
 }
 
 // UsersCard — кольцо пользователей по статусам, как на макете.
-function UsersCard({ users, online }: { users: User[]; online: string }) {
+function UsersCard({ users, online }: { users: UserOverview; online: string }) {
   const { t } = useTranslation()
   const navigate = useNavigate()
-  const count = (s: User['status']) => users.filter((u) => u.status === s).length
+  const count = (s: UserStatus) => users.counts[s] ?? 0
   const parts = [
     { key: 'active', value: count('active'), color: 'var(--color-success)' },
     { key: 'throttled', value: count('throttled'), color: 'var(--chart)' },
@@ -342,9 +342,9 @@ function UsersCard({ users, online }: { users: User[]; online: string }) {
     <Card>
       <h2 className="font-semibold">{t('dashboard.usersTitle')}</h2>
       <div className="mt-4 flex flex-wrap items-center gap-4">
-        <Ring segments={parts.map(p => ({ ...p, onSelect: () => navigate({ to: '/users', search: { status: p.key } }) }))} total={users.length}>
+        <Ring segments={parts.map(p => ({ ...p, onSelect: () => navigate({ to: '/users', search: { status: p.key } }) }))} total={users.total}>
           <Link to="/users" className="hover:underline">
-          <div className="text-2xl font-semibold tracking-tight">{users.length}</div>
+          <div className="text-2xl font-semibold tracking-tight">{users.total}</div>
           <div className="text-[11px] text-muted-foreground">{t('dashboard.usersTotal')}</div>
           </Link>
         </Ring>

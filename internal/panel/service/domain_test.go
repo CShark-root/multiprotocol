@@ -38,17 +38,27 @@ func TestDomainKeyRecoveryAndTLS(t *testing.T) {
 	if err := saveDomainPair(dir, old); err != nil {
 		t.Fatal(err)
 	}
-	block := filepath.Join(dir, "cert.pem.new")
+	// Block the final rename after the pending key has been staged.
+	block := filepath.Join(dir, "cert.pem")
+	if err := os.Rename(block, block+".saved"); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Mkdir(block, 0700); err != nil {
 		t.Fatal(err)
 	}
 	if err := saveDomainPair(dir, next); err == nil {
 		t.Fatal("expected blocked certificate write")
 	}
-	if _, err := tls.LoadX509KeyPair(filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")); err != nil {
-		t.Fatal(err)
+	if _, err := os.Stat(filepath.Join(dir, "key.pending")); !os.IsNotExist(err) {
+		t.Fatal("pending key not cleaned up")
 	}
 	if err := os.Remove(block); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(block+".saved", block); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tls.LoadX509KeyPair(block, filepath.Join(dir, "key.pem")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "key.pending"), next.KeyPEM, 0600); err != nil {

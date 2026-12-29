@@ -17,7 +17,16 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
   const [q, setQ] = useState('')
   const [sel, setSel] = useState(0)
   const input = useRef<HTMLInputElement>(null)
-  const users = useQuery({ queryKey: ['users'], queryFn: api.users.list })
+  const [term, setTerm] = useState('')
+  useEffect(() => {
+    const timer = setTimeout(() => setTerm(q.trim()), 150)
+    return () => clearTimeout(timer)
+  }, [q])
+  const users = useQuery({
+    queryKey: ['users', 'palette', term],
+    queryFn: ({ signal }) => api.users.page({ page: 1, limit: 12, q: term }, signal),
+    enabled: !!term && term === q.trim(), gcTime: 0,
+  })
   const inbounds = useQuery({ queryKey: ['inbounds'], queryFn: api.inbounds.list })
   const nodes = useQuery({ queryKey: ['nodes'], queryFn: api.nodes.list })
 
@@ -32,7 +41,7 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
       if (has(title, n.key)) out.push({ id: 'nav' + n.to, icon: <n.icon className="h-4 w-4" />, title, hint: t('palette.section'), go: () => navigate({ to: n.to }) })
     }
     if (s) {
-      for (const u of users.data ?? []) {
+      for (const u of users.data?.items ?? []) {
         if (has(u.name, u.note))
           out.push({ id: 'u' + u.id, icon: <UserIcon className="h-4 w-4" />, title: u.name, hint: t('palette.user'), go: () => navigate({ to: '/users', search: { user: u.id } }) })
       }
@@ -62,7 +71,7 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
         onClick={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
           if (e.key === 'Escape') onClose()
-          if (e.key === 'ArrowDown') (e.preventDefault(), setSel((v) => Math.min(v + 1, hits.length - 1)))
+          if (e.key === 'ArrowDown') (e.preventDefault(), setSel((v) => Math.min(v + 1, Math.max(0, hits.length - 1))))
           if (e.key === 'ArrowUp') (e.preventDefault(), setSel((v) => Math.max(v - 1, 0)))
           if (e.key === 'Enter') pick(hits[sel])
         }}
@@ -71,6 +80,7 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
           <Search className="h-4 w-4 text-muted-foreground" />
           <input
             ref={input}
+            maxLength={500}
             value={q}
             onChange={(e) => (setQ(e.target.value), setSel(0))}
             placeholder={t('palette.placeholder')}
@@ -79,7 +89,7 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
           <kbd className="rounded-md border px-1.5 text-[10px] text-muted-foreground">Esc</kbd>
         </div>
         <ul className="max-h-[50vh] overflow-y-auto p-1.5">
-          {hits.length === 0 && <li className="px-3 py-6 text-center text-sm text-muted-foreground">{t('palette.nothing')}</li>}
+          {hits.length === 0 && <li className="px-3 py-6 text-center text-sm text-muted-foreground">{t(term !== q.trim() || users.isFetching ? 'common.loading' : 'palette.nothing')}</li>}
           {hits.map((h, i) => (
             <li key={h.id}>
               <button

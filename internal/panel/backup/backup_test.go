@@ -7,6 +7,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -56,6 +57,17 @@ func TestRoundTrip(t *testing.T) {
 	got, err := Restore(bytes.NewReader(buf.Bytes()), dst)
 	if err != nil || len(got) != 3 {
 		t.Fatalf("restored %v, %v", got, err)
+	}
+	if runtime.GOOS != "windows" {
+		for _, name := range append(got, "panel.json.before-restore") {
+			info, err := os.Stat(filepath.Join(dst, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm() != 0600 {
+				t.Errorf("%s restored with permissions %o", name, info.Mode().Perm())
+			}
+		}
 	}
 	if b, _ := os.ReadFile(filepath.Join(dst, "panel.json.before-restore")); string(b) != "old" {
 		t.Error("the previous file must be kept")

@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+
+	"panel/internal/shared/privatefile"
 )
 
 const FileName = "panel.json"
@@ -179,11 +181,7 @@ func Save(dataDir string, cfg Config) error {
 		return err
 	}
 	path := filepath.Join(dataDir, FileName)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return privatefile.Write(path, append(b, '\n'))
 }
 
 const basePathAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"

@@ -40,6 +40,11 @@ func SingBox(inbounds []store.Inbound, users []store.User, rt Routing) ([]byte, 
 	if len(ins) == 0 {
 		return nil, nil
 	}
+	// Keep the routing and traffic accounting tables stable when a user
+	// only has credentials on another core or node.
+	users = filterUsers(users, func(u store.User) bool {
+		return hasInbound(u, inbounds, singboxProtocols)
+	})
 	// WARP goes through Xray's loopback bridge, like Hysteria: one WARP
 	// device for all cores, and per-user outbounds keep traffic accounting.
 	warp := rt.usesWarp() && rt.Bridge.Port > 0

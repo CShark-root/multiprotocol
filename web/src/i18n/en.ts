@@ -1457,7 +1457,6 @@ export const en: Messages = {
     commandText: 'Run this command on the new server (Ubuntu 22.04+ or Debian 12+). It installs the cores and the agent and connects the server to this panel.',
     commandSecret: 'The command holds the server secret key. Do not share it. If it leaked, issue a new one with the key button: the old one stops working.',
     emptyTitle: 'No other servers yet',
-    emptyText: 'Add a VPS: its inbounds join the users subscriptions next to this server.',
   },
   soon: {
     title: 'Work in progress',

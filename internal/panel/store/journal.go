@@ -111,11 +111,15 @@ func (s *Store) QueryLogs(ctx context.Context, f LogFilter) ([]LogEntry, error) 
 
 // PruneLogs keeps at most maxRows entries younger than maxAge.
 func (s *Store) PruneLogs(ctx context.Context, maxAge time.Duration, maxRows int, now time.Time) error {
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM logs WHERE ts < ?`, now.Add(-maxAge).UnixMilli()); err != nil {
+	if err := s.deleteBatches(ctx, `DELETE FROM logs WHERE id IN (SELECT id FROM logs WHERE ts < ? LIMIT ?)`, now.Add(-maxAge).UnixMilli()); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM logs WHERE id <= (SELECT id FROM logs ORDER BY id DESC LIMIT 1 OFFSET ?)`, maxRows)
-	return err
+	// Find the boundary once, rather than scanning maxRows for every chunk.
+	var cutoff sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, `SELECT (SELECT id FROM logs ORDER BY id DESC LIMIT 1 OFFSET ?)`, maxRows).Scan(&cutoff); err != nil || !cutoff.Valid {
+		return err
+	}
+	return s.deleteBatches(ctx, `DELETE FROM logs WHERE id IN (SELECT id FROM logs WHERE id <= ? ORDER BY id LIMIT ?)`, cutoff.Int64)
 }
 
 type Event struct {
@@ -179,8 +183,7 @@ func (s *Store) PruneEvents(ctx context.Context, maxAge time.Duration, now time.
 	if _, err := s.db.ExecContext(ctx, "DELETE FROM subscription_devices WHERE last_seen<?", now.Add(-deviceWindow).Unix()); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM events WHERE ts < ?`, now.Add(-maxAge).Unix())
-	return err
+	return s.deleteBatches(ctx, `DELETE FROM events WHERE id IN (SELECT id FROM events WHERE ts < ? LIMIT ?)`, now.Add(-maxAge).Unix())
 }
 
 type AuditRecord struct {

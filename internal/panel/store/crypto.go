@@ -131,44 +131,40 @@ func (s *Store) encryptExisting(ctx context.Context) (bool, error) {
 			}
 		}
 		for _, table := range []struct {
-			name, id, value, context string
+			name, value, purpose string
 		}{
-			{"settings", "key", "value_json", "settings"},
-			{"inbounds", "id", "settings_json", "inbound settings"},
-			{"audit_log", "id", "diff_json", "audit diff"},
+			{"settings", "value_json", "settings"},
+			{"inbounds", "settings_json", "inbound settings"},
+			{"audit_log", "diff_json", "audit diff"},
+			{"admins", "totp_secret", "admin TOTP secret"},
 		} {
-			ok, err := encryptRows(ctx, tx, s.cipher, table.name, table.id, table.value, table.context)
+			// Only fixed table and column names from the list above enter SQL.
+			query := fmt.Sprintf("SELECT rowid, %s FROM %s WHERE %[1]s <> '' AND %[1]s NOT GLOB ?1", table.value, table.name)
+			update := fmt.Sprintf("UPDATE %s SET %s = ? WHERE rowid = ?", table.name, table.value)
+			err := migrateSecretRows(ctx, tx, query, func(rows *sql.Rows, id *int64, value *string) error {
+				return rows.Scan(id, value)
+			}, func(id int64, value string) error {
+				encrypted, err := s.cipher.encrypt(table.purpose, value)
+				if err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, update, encrypted, id); err != nil {
+					return err
+				}
+				changed = true
+				return nil
+			})
 			if err != nil {
 				return err
 			}
-			changed = changed || ok
 		}
-		// Filter in SQLite so normal restarts don't retain every user's secrets.
-		rows, err := tx.QueryContext(ctx, `SELECT id, sub_token, uuid, COALESCE(amnezia_key, '') FROM users
-			WHERE sub_token_hash IS NULL OR sub_token NOT GLOB ?1 OR uuid NOT GLOB ?1
-			OR (amnezia_key <> '' AND amnezia_key NOT GLOB ?1)`, encryptedPrefix+"*")
-		if err != nil {
-			return err
-		}
-		type userSecrets struct {
-			id      int64
-			token   string
-			uuid    string
-			amnezia string
-		}
-		var users []userSecrets
-		for rows.Next() {
-			var u userSecrets
-			if err := rows.Scan(&u.id, &u.token, &u.uuid, &u.amnezia); err != nil {
-				rows.Close()
-				return err
-			}
-			users = append(users, u)
-		}
-		if err := errors.Join(rows.Close(), rows.Err()); err != nil {
-			return err
-		}
-		for _, u := range users {
+
+		type userSecrets struct{ token, uuid, amnezia string }
+		return migrateSecretRows(ctx, tx, `SELECT id, sub_token, uuid, COALESCE(amnezia_key, '') FROM users
+			WHERE (sub_token_hash IS NULL OR sub_token NOT GLOB ?1 OR uuid NOT GLOB ?1
+			OR (amnezia_key <> '' AND amnezia_key NOT GLOB ?1))`, func(rows *sql.Rows, id *int64, u *userSecrets) error {
+			return rows.Scan(id, &u.token, &u.uuid, &u.amnezia)
+		}, func(id int64, u userSecrets) error {
 			plainToken, err := s.cipher.decrypt("user subscription token", u.token)
 			if err != nil {
 				return err
@@ -186,82 +182,59 @@ func (s *Store) encryptExisting(ctx context.Context) (bool, error) {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE users SET sub_token = ?, sub_token_hash = ?, uuid = ?, amnezia_key = ? WHERE id = ?`,
-				token, s.cipher.tokenHash(plainToken), uuid, amnezia, u.id); err != nil {
+				token, s.cipher.tokenHash(plainToken), uuid, amnezia, id); err != nil {
 				return err
 			}
 			changed = true
-		}
-		rows, err = tx.QueryContext(ctx, `SELECT id, COALESCE(totp_secret, '') FROM admins`)
-		if err != nil {
-			return err
-		}
-		type adminSecret struct {
-			id     int64
-			secret string
-		}
-		var admins []adminSecret
-		for rows.Next() {
-			var a adminSecret
-			if err := rows.Scan(&a.id, &a.secret); err != nil {
-				rows.Close()
-				return err
-			}
-			admins = append(admins, a)
-		}
-		if err := errors.Join(rows.Close(), rows.Err()); err != nil {
-			return err
-		}
-		for _, a := range admins {
-			if a.secret == "" || strings.HasPrefix(a.secret, encryptedPrefix) {
-				continue
-			}
-			secret, err := s.cipher.encrypt("admin TOTP secret", a.secret)
-			if err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE admins SET totp_secret = ? WHERE id = ?`, secret, a.id); err != nil {
-				return err
-			}
-			changed = true
-		}
-		return nil
+			return nil
+		})
 	})
 	return changed, err
 }
 
-func encryptRows(ctx context.Context, tx *sql.Tx, c *secretCipher, table, idColumn, valueColumn, context string) (bool, error) {
-	query := fmt.Sprintf("SELECT %s, %s FROM %s WHERE %[2]s <> '' AND %[2]s NOT GLOB ?", idColumn, valueColumn, table)
-	rows, err := tx.QueryContext(ctx, query, encryptedPrefix+"*")
-	if err != nil {
-		return false, err
+// Bound the working set on the first startup of a legacy database. Close the
+// reader before updating rows and retain the original all-or-nothing transaction.
+// These tables have stable rowids for the duration of this transaction.
+func migrateSecretRows[T any](ctx context.Context, tx *sql.Tx, query string, scan func(*sql.Rows, *int64, *T) error, apply func(int64, T) error) error {
+	const batchSize = 128
+	type entry struct {
+		id    int64
+		value T
 	}
-	type row struct {
-		id    any
-		value string
-	}
-	var values []row
-	for rows.Next() {
-		var r row
-		if err := rows.Scan(&r.id, &r.value); err != nil {
-			rows.Close()
-			return false, err
+	var last int64
+	batch := make([]entry, 0, batchSize)
+	for {
+		args := []any{encryptedPrefix + "*"}
+		q := query
+		if len(batch) > 0 {
+			q += " AND rowid > ?2"
+			args = append(args, last)
+			clear(batch)
+			batch = batch[:0]
 		}
-		values = append(values, r)
-	}
-	if err := errors.Join(rows.Close(), rows.Err()); err != nil {
-		return false, err
-	}
-	changed := false
-	for _, r := range values {
-		encrypted, err := c.encrypt(context, r.value)
+		rows, err := tx.QueryContext(ctx, q+" ORDER BY rowid LIMIT ?", append(args, batchSize)...)
 		if err != nil {
-			return false, err
+			return err
 		}
-		update := fmt.Sprintf("UPDATE %s SET %s = ? WHERE %s = ?", table, valueColumn, idColumn)
-		if _, err := tx.ExecContext(ctx, update, encrypted, r.id); err != nil {
-			return false, err
+		for rows.Next() {
+			var e entry
+			if err := scan(rows, &e.id, &e.value); err != nil {
+				rows.Close()
+				return err
+			}
+			batch = append(batch, e)
 		}
-		changed = true
+		if err := errors.Join(rows.Close(), rows.Err()); err != nil {
+			return err
+		}
+		for _, e := range batch {
+			if err := apply(e.id, e.value); err != nil {
+				return err
+			}
+			last = e.id
+		}
+		if len(batch) < batchSize {
+			return nil
+		}
 	}
-	return changed, nil
 }

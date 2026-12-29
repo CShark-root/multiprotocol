@@ -26,7 +26,7 @@ import {
   type RoutingRule,
   type RoutingSettings,
   type Trace,
-  type User,
+  type UserOption,
 } from '@/lib/api'
 import { cn, formatBytes } from '@/lib/utils'
 import { RoutePreview } from '@/components/RoutePreview'
@@ -68,7 +68,7 @@ export function RoutingPage() {
   const [tab, choose] = useSavedTab('routing.tab', routingTabs)
   const qc = useQueryClient()
   const routing = useQuery({ queryKey: ['routing'], queryFn: api.routing.get })
-  const users = useQuery({ queryKey: ['users'], queryFn: api.users.list })
+  const users = useQuery({ queryKey: ['users', 'options'], queryFn: api.users.options, gcTime: 0 })
   const [draft, setDraft] = useState<RoutingSettings | null>(null)
   const [dnsView, setDnsView] = useState<DNSView>('servers')
   const [hostsText, setHostsText] = useState<string | null>(null)
@@ -425,7 +425,7 @@ function SupportMarks({ support }: { support?: RoutingRule['support'] }) {
   )
 }
 
-function RulesCard({ s, edit, users }: CardProps & { users: User[] }) {
+function RulesCard({ s, edit, users }: CardProps & { users: UserOption[] }) {
   const { t } = useTranslation()
   const outLabel = useExitLabel(s)
   const [editing, setEditing] = useState<{ index: number; rule: RoutingRule } | null>(null)
@@ -504,7 +504,7 @@ function RulesCard({ s, edit, users }: CardProps & { users: User[] }) {
   )
 }
 
-function ruleSummary(r: RoutingRule, users: User[], t: (k: string, o?: Record<string, unknown>) => string): string {
+function ruleSummary(r: RoutingRule, users: UserOption[], t: (k: string, o?: Record<string, unknown>) => string): string {
   const parts: string[] = []
   if (r.match.length) parts.push(r.match.slice(0, 3).join(', ') + (r.match.length > 3 ? ` +${r.match.length - 3}` : ''))
   if (r.ports) parts.push(t('routing.portsShort', { ports: r.ports }))
@@ -523,7 +523,7 @@ function RuleDialog({
   onSave,
 }: {
   rule: RoutingRule
-  users: User[]
+  users: UserOption[]
   settings: RoutingSettings
   warpOff: boolean
   onClose: () => void

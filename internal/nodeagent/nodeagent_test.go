@@ -10,6 +10,8 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -74,6 +76,23 @@ func TestPrivateStateAfterRestart(t *testing.T) {
 	a.remember(resp)
 	if err := a.save("traffic", trafficBatch{"id", []agent.TrafficDelta{{Up: 12}}}); err != nil {
 		t.Fatal(err)
+	}
+	if err := SaveConfig(dir, a.cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := LoadConfig(dir); err != nil || cfg != a.cfg {
+		t.Fatal("agent config did not round-trip")
+	}
+	if runtime.GOOS != "windows" {
+		for _, p := range []string{filepath.Join(dir, configName), a.statePath("config"), a.statePath("traffic"), a.statePath("ack")} {
+			info, err := os.Stat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm() != 0600 {
+				t.Errorf("%s permissions %o", filepath.Base(p), info.Mode().Perm())
+			}
+		}
 	}
 	b := fresh()
 	b.offline(t.Context())

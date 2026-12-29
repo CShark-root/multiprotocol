@@ -19,6 +19,8 @@
 
 Give each person one subscription link. When you add a server or change a port, they can refresh the subscription in their app without signing in to the panel. WireGuard devices get a separate configuration file or QR code.
 
+**[What's new in v0.2.2](CHANGELOG.md)** — Search and filter users on the server, select users across pages, and change access groups with fewer interruptions to unrelated connections.
+
 ## Install
 
 You need a Linux server with systemd and root access. The installer supports Ubuntu 22.04+ and Debian 12+ on x86-64 and ARM64.

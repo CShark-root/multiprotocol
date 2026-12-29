@@ -151,7 +151,7 @@ export function AccessFields({ value, change, inbounds, groups, previouslyGroupe
 
 type GroupScreen = { page: 'list' } | { page: 'edit'; group?: AccessGroup } | { page: 'members'; group: AccessGroup }
 
-export function AccessGroups({ groups, users, onClose }: { groups: AccessGroup[]; users: User[]; onClose: () => void }) {
+export function AccessGroups({ groups, users, onClose }: { groups: AccessGroup[]; users: Pick<User, 'id' | 'name' | 'groupIds'>[]; onClose: () => void }) {
   const { t } = useTranslation()
   const qc = useQueryClient()
   const inbounds = useQuery({ queryKey: ['inbounds'], queryFn: api.inbounds.list })

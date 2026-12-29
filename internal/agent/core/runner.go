@@ -17,6 +17,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"panel/internal/shared/privatefile"
 )
 
 var ErrNotInstalled = errors.New("core binary is not installed")
@@ -111,7 +113,7 @@ func (r *Runner) Apply(ctx context.Context, cfg []byte) error {
 	ext := filepath.Ext(r.spec.Config)
 	base := strings.TrimSuffix(live, ext)
 	next, prev := base+".next"+ext, base+".prev"+ext
-	if err := os.WriteFile(next, cfg, 0o600); err != nil {
+	if err := privatefile.Write(next, cfg); err != nil {
 		return err
 	}
 	defer os.Remove(next)

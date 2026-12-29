@@ -35,6 +35,7 @@ import (
 	"panel/internal/nodeproto"
 	"panel/internal/panel/localdns"
 	"panel/internal/panel/service"
+	"panel/internal/shared/privatefile"
 	"panel/internal/shared/version"
 )
 
@@ -58,12 +59,11 @@ func LoadConfig(dataDir string) (Config, error) {
 }
 
 func SaveConfig(dataDir string, c Config) error {
-	b, _ := json.MarshalIndent(c, "", "  ")
-	p := filepath.Join(dataDir, configName)
-	if err := os.WriteFile(p+".new", b, 0o600); err != nil {
+	b, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
 		return err
 	}
-	return os.Rename(p+".new", p)
+	return privatefile.Write(filepath.Join(dataDir, configName), b)
 }
 
 // Join разбирает код из команды установки и сохраняет agent.json.

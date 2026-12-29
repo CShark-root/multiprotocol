@@ -82,6 +82,14 @@ export type User = {
   updatedAt: string
 }
 
+export type UserOption = Pick<User, 'id' | 'name' | 'status'>
+export type UserOverview = {
+  total: number
+  counts: Partial<Record<UserStatus, number>>
+  expiring: (Pick<User, 'id' | 'name'> & { expireAt: string })[]
+  quota: Pick<User, 'id' | 'name' | 'trafficLimit' | 'trafficUsed'>[]
+}
+
 export type UserInput = {
   name: string
   note: string
@@ -623,7 +631,13 @@ export const api = {
   trafficByDay: (days = 30) => request<DayTraffic[]>('GET', `stats/traffic?days=${days}`),
   trafficMinutes: (day: string) => request<MinuteTraffic[]>('GET', `stats/traffic/minutes?day=${encodeURIComponent(day)}`),
   users: {
-    list: () => request<User[]>('GET', 'users'),
+    overview: () => request<UserOverview>('GET', 'users?view=overview'),
+    options: () => request<UserOption[]>('GET', 'users?view=options'),
+    get: (id: number, signal: AbortSignal) => request<User>('GET', 'users/' + id, undefined, signal),
+    directory: ({ signal }: { signal: AbortSignal }) =>
+      request<Pick<User, 'id' | 'name' | 'groupIds'>[]>('GET', 'users?view=directory', undefined, signal),
+    page: (params: { page: number; limit: number; q?: string; group?: string; status?: string }, signal: AbortSignal) =>
+      request<{ items: User[]; page: number; total: number; all: number }>('GET', 'users' + query(params), undefined, signal),
     create: (input: UserInput) => request<User>('POST', 'users', input),
     setEnabled: (id: number, enabled: boolean) => request<User>('PUT', `users/${id}/enabled`, { enabled }),
     update: (id: number, input: UserInput) => request<User>('PUT', `users/${id}`, input),

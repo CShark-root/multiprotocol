@@ -69,6 +69,24 @@ func (in userInputDTO) toInput() service.UserInput {
 }
 
 func (s *server) listUsers(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	if view := q.Get("view"); view == "overview" || view == "options" {
+		s.userOverview(w, r, view == "options")
+		return
+	}
+	if q.Get("view") == "directory" {
+		items, err := s.Store.UserDirectory(r.Context())
+		if err != nil {
+			s.handleError(w, r, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, items)
+		return
+	}
+	if q.Has("page") {
+		s.listUserPage(w, r)
+		return
+	}
 	users, err := s.Users.List(r.Context())
 	if err != nil {
 		s.handleError(w, r, err)
@@ -79,6 +97,105 @@ func (s *server) listUsers(w http.ResponseWriter, r *http.Request) {
 		out[i] = s.toUserDTO(u)
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *server) userOverview(w http.ResponseWriter, r *http.Request, optionsOnly bool) {
+	type option struct {
+		ID     int64          `json:"id"`
+		Name   string         `json:"name"`
+		Status service.Status `json:"status"`
+	}
+	type alert struct {
+		ID           int64      `json:"id"`
+		Name         string     `json:"name"`
+		ExpireAt     *time.Time `json:"expireAt,omitempty"`
+		TrafficUsed  int64      `json:"trafficUsed,omitempty"`
+		TrafficLimit int64      `json:"trafficLimit,omitempty"`
+	}
+	now := s.Users.Now()
+	until := now.Add(7 * 24 * time.Hour)
+	options := []option{}
+	expiring, quota := []alert{}, []alert{}
+	counts := map[service.Status]int{}
+	total := 0
+	err := s.Store.UserSummaries(r.Context(), func(u store.User) {
+		status := service.StatusOf(u, now)
+		if optionsOnly {
+			options = append(options, option{u.ID, u.Name, status})
+			return
+		}
+		total++
+		counts[status]++
+		if !u.Enabled || status == service.StatusExpired {
+			return
+		}
+		if u.ExpireAt != nil && !u.ExpireAt.After(until) {
+			expiring = append(expiring, alert{ID: u.ID, Name: u.Name, ExpireAt: u.ExpireAt})
+		}
+		if u.TrafficLimit > 0 && float64(u.TrafficUsed) >= float64(u.TrafficLimit)*0.9 {
+			quota = append(quota, alert{ID: u.ID, Name: u.Name, TrafficUsed: u.TrafficUsed, TrafficLimit: u.TrafficLimit})
+		}
+	})
+	if err != nil {
+		s.handleError(w, r, err)
+		return
+	}
+	if optionsOnly {
+		writeJSON(w, http.StatusOK, options)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"total": total, "counts": counts, "expiring": expiring, "quota": quota})
+}
+
+func (s *server) listUserPage(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	bad := func() { writeError(w, http.StatusBadRequest, "bad_request", "invalid user page or filter") }
+	f := store.UserFilter{Limit: 20, Search: q.Get("q"), Status: q.Get("status")}
+	var err error
+	f.Page, err = strconv.Atoi(q.Get("page"))
+	if err != nil || f.Page < 1 || len(f.Search) > 2048 {
+		bad()
+		return
+	}
+	if q.Has("limit") {
+		f.Limit, err = strconv.Atoi(q.Get("limit"))
+		if err != nil || f.Limit < 1 || f.Limit > 100 {
+			bad()
+			return
+		}
+	}
+	switch group := q.Get("group"); group {
+	case "":
+	case "none":
+		f.Group = -1
+	default:
+		f.Group, err = strconv.ParseInt(group, 10, 64)
+		if err != nil || f.Group <= 0 {
+			bad()
+			return
+		}
+	}
+	switch service.Status(f.Status) {
+	case "", service.StatusActive, service.StatusDisabled, service.StatusExpired, service.StatusThrottled, service.StatusLimited:
+	case "online":
+		entries, _ := s.onlineNow(r)
+		for _, e := range entries {
+			f.Online = append(f.Online, e.UserID)
+		}
+	default:
+		bad()
+		return
+	}
+	p, err := s.Store.UserPage(r.Context(), f, s.Users.Now())
+	if err != nil {
+		s.handleError(w, r, err)
+		return
+	}
+	items := make([]userDTO, len(p.Items))
+	for i, u := range p.Items {
+		items[i] = s.toUserDTO(u)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": p.Total, "all": p.All, "page": p.Page})
 }
 
 func (s *server) getUser(w http.ResponseWriter, r *http.Request) {

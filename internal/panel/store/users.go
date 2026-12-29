@@ -330,14 +330,12 @@ func (s *Store) TrafficByMinute(ctx context.Context, userID, from, end int64) ([
 
 // PruneTrafficMinutes enforces the seven-day fine-grained history window.
 func (s *Store) PruneTrafficMinutes(ctx context.Context, before int64) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM traffic_minutes WHERE minute < ?`, before)
-	return err
+	return s.deleteBatches(ctx, `DELETE FROM traffic_minutes WHERE rowid IN (SELECT rowid FROM traffic_minutes WHERE minute < ? LIMIT ?)`, before)
 }
 
 // PruneTrafficDaily drops daily rows older than `before` (YYYY-MM-DD).
 func (s *Store) PruneTrafficDaily(ctx context.Context, before string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM traffic_daily WHERE day < ?`, before)
-	return err
+	return s.deleteBatches(ctx, `DELETE FROM traffic_daily WHERE rowid IN (SELECT rowid FROM traffic_daily WHERE day < ? LIMIT ?)`, before)
 }
 
 func (s *Store) CreateUser(ctx context.Context, f UserFields, subToken, uuid string, now time.Time) (User, error) {

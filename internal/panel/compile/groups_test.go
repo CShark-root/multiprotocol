@@ -26,7 +26,8 @@ func TestGroupCompilation(t *testing.T) {
 		}
 		rt := NewRouting(s, "", nil, nil, nil).ForServer("main", "", nil)
 		users := []store.User{{ID: 7, UUID: "u", SpeedLimitMbps: 10}}
-		x, err := Xray(nil, users, "127.0.0.1:19090", rt)
+		// The limited login is needed even on a node with only sing-box listeners.
+		x, err := Xray([]store.Inbound{sbInbound()}, users, "127.0.0.1:19090", rt)
 		if err != nil {
 			t.Fatal(err)
 		}

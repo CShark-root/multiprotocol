@@ -194,3 +194,48 @@ func databaseContains(t *testing.T, dir, value string) bool {
 func errorsIsNotExist(err error) bool {
 	return err != nil && os.IsNotExist(err)
 }
+
+func TestLegacyMigrationAcrossBatches(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(ctx, filepath.Join(t.TempDir(), "legacy.db"))
+	must(t, err)
+	defer s.Close()
+	const series = "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<300) "
+	_, err = s.db.ExecContext(ctx, series+"INSERT INTO audit_log(ts,action,diff_json) SELECT i,'fixture',json_object('seq',i) FROM n")
+	must(t, err)
+	_, err = s.db.ExecContext(ctx, series+"INSERT INTO users(name,sub_token,uuid,created_at,updated_at) SELECT 'test'||i,'token'||i,'uuid'||i,0,0 FROM n")
+	must(t, err)
+	// A failure in a later batch must roll back earlier writes as well.
+	_, err = s.db.ExecContext(ctx, "CREATE TRIGGER stop_migration BEFORE UPDATE ON users WHEN old.id=260 BEGIN SELECT RAISE(ABORT,'fixture'); END")
+	must(t, err)
+	if _, err := s.encryptExisting(ctx); err == nil {
+		t.Fatal("expected interrupted migration")
+	}
+	var count int
+	must(t, s.db.QueryRowContext(ctx, "SELECT count(*) FROM users WHERE sub_token_hash IS NULL").Scan(&count))
+	if count != 300 {
+		t.Fatal("partial migration")
+	}
+	_, err = s.db.ExecContext(ctx, "DROP TRIGGER stop_migration")
+	must(t, err)
+	changed, err := s.encryptExisting(ctx)
+	must(t, err)
+	if !changed {
+		t.Fatal("migration skipped")
+	}
+	changed, err = s.encryptExisting(ctx)
+	must(t, err)
+	if changed {
+		t.Fatal("migration not idempotent")
+	}
+	audit, err := s.ListAudit(ctx, 0, 500)
+	must(t, err)
+	if len(audit) != 300 || string(audit[0].Diff) != `{"seq":300}` || string(audit[299].Diff) != `{"seq":1}` {
+		t.Fatal("audit changed")
+	}
+	users, err := s.ListUsers(ctx)
+	must(t, err)
+	if len(users) != 300 || users[299].SubToken != "token300" || users[0].UUID != "uuid1" {
+		t.Fatal("user fields changed")
+	}
+}

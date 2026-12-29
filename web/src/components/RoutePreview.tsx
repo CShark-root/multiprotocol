@@ -3,10 +3,10 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { Waypoints } from 'lucide-react'
-import { api, ApiError, type RouteQuery, type RouteResult, type RoutingSettings, type User } from '@/lib/api'
+import { api, ApiError, type RouteQuery, type RouteResult, type RoutingSettings, type UserOption } from '@/lib/api'
 import { Button, Dialog, Field, Input, Select } from './ui'
 
-type Props = { saved: RoutingSettings; draft?: RoutingSettings; users: User[] }
+type Props = { saved: RoutingSettings; draft?: RoutingSettings; users: UserOption[] }
 
 export function RoutePreview(props: Props) {
   const { t } = useTranslation()

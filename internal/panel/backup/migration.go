@@ -19,6 +19,7 @@ import (
 
 	"panel/internal/panel/config"
 	"panel/internal/panel/store"
+	"panel/internal/shared/privatefile"
 )
 
 const setupFile = ".setup-code"
@@ -35,7 +36,7 @@ func InitSetupCode(dir string, needed bool) error {
 	if SetupCode(dir) != "" {
 		return nil
 	}
-	return os.WriteFile(path, []byte(rand.Text()+"\n"), 0600)
+	return privatefile.Write(path, []byte(rand.Text()+"\n"))
 }
 
 func SetupCode(dir string) string {
