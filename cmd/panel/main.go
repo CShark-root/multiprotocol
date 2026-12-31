@@ -3,6 +3,7 @@
 //	panel [-data-dir DIR] [-dev]   serve the panel
 //	panel show-url [-data-dir DIR] print the secret panel URL
 //	panel version
+//	panel uninstall [--purge]    remove a systemd installation
 package main
 
 import (
@@ -57,6 +58,8 @@ import (
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "uninstall":
+			os.Exit(uninstall(os.Args[2:]))
 		case "version":
 			fmt.Println(version.Version)
 			return

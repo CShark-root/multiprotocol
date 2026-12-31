@@ -19,7 +19,7 @@
 
 Дайте пользователю одну ссылку на подписку. Если вы добавите сервер или смените порт, достаточно обновить подписку в приложении. Доступ к панели пользователю не нужен. Для WireGuard можно скачать файл конфигурации или отсканировать QR-код.
 
-**[Что нового в v0.2.2](CHANGELOG.md)** — поиск и фильтрация пользователей на сервере, массовый выбор на нескольких страницах и меньше обрывов соединений при изменении прав доступа. [Как проверяли обновление](docs/audit-0.2.2.md).
+**[Что нового в v0.2.3](CHANGELOG.md)** — [удаление панели или агента](#удаление) одной командой. По умолчанию данные и резервные копии сохраняются.
 
 ## Установка
 
@@ -210,6 +210,7 @@ curl -fsSL https://raw.githubusercontent.com/CShark-root/multiprotocol/main/scri
 | Команда | Что делает |
 |---|---|
 | `panel version` | версия панели |
+| `sudo panel uninstall` | [удалить панель или агент](#удаление), сохранив данные |
 | `panel show-url -data-dir /var/lib/panel` | адрес панели (порт и секретный путь) |
 | `panel set-host -data-dir /var/lib/panel АДРЕС` | адрес сервера в ссылках клиентов (IP или домен) |
 | `panel admin -data-dir /var/lib/panel -username ЛОГИН` | задать новый пароль, он читается со stdin |
@@ -274,35 +275,25 @@ sudo bash /usr/local/lib/panel/install-singbox.sh v1.14.10
 
 ## Удаление
 
-Сначала сделайте резервную копию, если панель ещё может пригодиться:
+На сервере с панелью или агентом выполните:
 
 ```bash
-sudo -u panel panel backup -data-dir /var/lib/panel -out /var/lib/panel/mp-backup.tar.gz
+sudo panel uninstall
 ```
 
-Остановить и убрать службы:
+Команда останавливает службы на этом VPS, удаляет программу, ядра, файлы systemd, правила панели в nftables и её настройки BBR и polkit. Текущие параметры ядра могут сохраниться до перезагрузки. Docker и контейнеры Amnezia продолжают работать. Другие VPS команда не затрагивает.
+
+По умолчанию остаются пользователь Linux `panel`, база, ключи, настройки и резервные копии. Для восстановления работы повторите установку.
+
+**Для полного удаления** сразу используйте `sudo panel uninstall --purge` вместо обычной команды. После ввода `PURGE` будут удалены также учётная запись `panel` и оба каталога данных целиком. Заранее перенесите резервную копию за пределы `/var/lib/panel` и `/var/lib/panel-amnezia`, лучше на другой компьютер.
+
+**Если старая инструкция уже удалила базу, а панель ещё открывается**, проверьте `systemctl show panel -p ActiveState -p FragmentPath`. В Ubuntu 24.04 отсутствие службы агента могло прервать групповое отключение служб. Процесс продолжит работать даже после удаления программы. Если нужно восстановить данные и копии нет, не останавливайте процесс до попытки восстановления открытых файлов.
+
+Если в старой версии нет команды `uninstall` или бинарник уже удалён, запустите тот же скрипт отдельно. Для полной очистки добавьте `--purge` после `bash -s --`.
 
 ```bash
-sudo systemctl disable --now panel panel-amnezia panel-net panel-update.path panel-agent 2>/dev/null; sudo nft delete table inet panel_hop 2>/dev/null; true
+curl -fsSL https://raw.githubusercontent.com/CShark-root/multiprotocol/main/cmd/panel/uninstall.sh | sudo bash -s --
 ```
-
-```bash
-sudo rm -f /etc/systemd/system/panel.service /etc/systemd/system/panel-amnezia.service /etc/systemd/system/panel-net.service /etc/systemd/system/panel-update.service /etc/systemd/system/panel-update.path /etc/systemd/system/panel-agent.service && sudo systemctl daemon-reload
-```
-
-Удалить программу, ядра и системные настройки панели (BBR и право на перезагрузку):
-
-```bash
-sudo rm -rf /usr/local/bin/panel /usr/local/lib/panel /etc/sysctl.d/99-zz-panel.conf /etc/sysctl.d/90-panel.conf /etc/modules-load.d/panel-bbr.conf /etc/polkit-1/localauthority/50-local.d/50-panel-reboot.pkla /etc/polkit-1/rules.d/50-panel-reboot.rules
-```
-
-Удалить данные: пользователей, ключи, копии файлов Amnezia. Это необратимо:
-
-```bash
-sudo rm -rf /var/lib/panel /var/lib/panel-amnezia && sudo userdel panel
-```
-
-Docker и контейнеры Amnezia остаются на месте и работают дальше. Их удаляют через приложение Amnezia.
 
 ## Сборка
 

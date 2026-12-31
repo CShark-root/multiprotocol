@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.3
+
+- Run `sudo panel uninstall` to remove MultiProtocol from a panel or agent host while keeping data, keys and backups. For a full removal, move backups off the host first, run `sudo panel uninstall --purge` and confirm with `PURGE`.
+- Fixed an Ubuntu 24.04 issue in the previous manual instructions. A missing agent unit could leave the panel running after its files were deleted. The uninstaller stops and checks each service individually and cleans up the panel's nftables tables.
+- Both READMEs now include a [standalone script](cmd/panel/uninstall.sh) for older versions and incomplete removals. Tested on Ubuntu 22.04 and 24.04.
+
 ## v0.2.2
 
 ### User management

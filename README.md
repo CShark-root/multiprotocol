@@ -19,7 +19,7 @@
 
 Give each person one subscription link. When you add a server or change a port, they can refresh the subscription in their app without signing in to the panel. WireGuard devices get a separate configuration file or QR code.
 
-**[What's new in v0.2.2](CHANGELOG.md)** — Search and filter users on the server, select users across pages, and change access groups with fewer interruptions to unrelated connections.
+**[What's new in v0.2.3](CHANGELOG.md)** — [Uninstall](#uninstall) the panel or agent with one command. Data and backups are kept by default.
 
 ## Install
 
@@ -170,6 +170,28 @@ sudo systemctl start panel
 ```
 
 For an encrypted Telegram backup, use the `.mpbk` file and enter the backup password when prompted. Sign in again after restoration. If the server address changed, update the host used for client links.
+
+## Uninstall
+
+Run this on the panel host or an agent:
+
+```bash
+sudo panel uninstall
+```
+
+This stops the local services and removes the program, cores, systemd units, panel nftables rules, and BBR and polkit configuration files. Running kernel settings may persist until reboot. Docker, Amnezia containers and other servers are unaffected.
+
+By default the Linux account `panel`, database, keys, settings and backups stay on disk. Run the installer again to resume using them.
+
+**For a clean removal**, run `sudo panel uninstall --purge` instead. Typing `PURGE` also deletes the `panel` account and both data directories. First move backups outside `/var/lib/panel` and `/var/lib/panel-amnezia`, preferably off the server.
+
+**If the old instructions removed the database but the panel still responds**, check `systemctl show panel -p ActiveState -p FragmentPath`. On Ubuntu 24.04 a missing agent unit could prevent systemd from stopping any of the services. A running process can outlive the executable file. If you need the data and have no backup, attempt recovery of open files before stopping the process.
+
+For older releases without the command or if the binary is already gone, run the same script directly. For a full purge append `--purge` after `bash -s --`.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/CShark-root/multiprotocol/main/cmd/panel/uninstall.sh | sudo bash -s --
+```
 
 ## Troubleshooting
 
